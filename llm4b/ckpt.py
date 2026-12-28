@@ -11,10 +11,14 @@ from .config import ModelConfig
 from .model import MoETransformer
 
 
-def save_pt(out_dir, step, model, opt, scaler, cfg, args, keep=3):
+def _opts(opt):
+    return getattr(opt, "optimizers", opt)
+
+
+def save_pt(out_dir, step, model, opt, scaler, cfg, args, keep=3, extra=None):
     state = {"model": model.state_dict(), "optimizer": opt.state_dict(),
              "scaler": scaler.state_dict() if scaler else None,
-             "step": step, "config": dataclasses.asdict(cfg), "args": args}
+             "step": step, "config": dataclasses.asdict(cfg), "args": args, "extra": extra or {}}
     path = os.path.join(out_dir, f"step_{step:07d}.pt")
     torch.save(state, path + ".tmp")
     os.replace(path + ".tmp", path)
@@ -45,7 +49,7 @@ def _expert_dtensor(t, d):
 
 def _sharded_state(model, opt, d):
     from torch.distributed.checkpoint.state_dict import get_state_dict
-    msd, osd = get_state_dict(model, opt)
+    msd, osd = get_state_dict(model, _opts(opt))
     wrapped = []
     # expert-parallel tensors are plain local slices; describe them as shards so dcp saves every rank's part
     if d.ep > 1:
@@ -56,21 +60,21 @@ def _sharded_state(model, opt, d):
                 continue
             # copy so the live optimizer state keeps plain tensors
             st = osd["state"][k] = dict(osd["state"][k])
-            for s in ("exp_avg", "exp_avg_sq"):
+            for s in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
                 if s in st:
                     st[s] = _expert_dtensor(st[s], d)
                     wrapped.append((st, s))
     return msd, osd, wrapped
 
 
-def save_dcp(out_dir, step, model, opt, cfg, args, d, keep=3):
+def save_dcp(out_dir, step, model, opt, cfg, args, d, keep=3, extra=None):
     import torch.distributed.checkpoint as dcp
     path = os.path.join(out_dir, f"dcp_{step:07d}")
     msd, osd, _ = _sharded_state(model, opt, d)
     dcp.save({"model": msd, "optim": osd}, checkpoint_id=path)
     if d.main:
-        torch.save({"step": step, "config": dataclasses.asdict(cfg), "args": args, "world": d.world, "ep": d.ep},
-                   os.path.join(path, "extra.pt"))
+        torch.save({"step": step, "config": dataclasses.asdict(cfg), "args": args, "world": d.world, "ep": d.ep,
+                    "extra": extra or {}}, os.path.join(path, "extra.pt"))
         tmp = os.path.join(out_dir, "latest_dcp.tmp")
         with open(tmp, "w") as f:
             f.write(os.path.basename(path))
@@ -87,7 +91,7 @@ def load_dcp(path, model, opt, d):
     dcp.load({"model": msd, "optim": osd}, checkpoint_id=path)
     for holder, key in wrapped:
         holder[key] = holder[key].to_local()
-    set_state_dict(model, opt, model_state_dict=msd, optim_state_dict=osd)
+    set_state_dict(model, _opts(opt), model_state_dict=msd, optim_state_dict=osd)
     return torch.load(os.path.join(path, "extra.pt"), map_location="cpu", weights_only=False)
 
 

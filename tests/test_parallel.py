@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 
+import pytest
 import torch
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -37,18 +38,9 @@ def run_case(case, out, nproc=2, timeout=300):
         return json.load(f)
 
 
-def test_expert_parallel_matches_single_process(tmp_path):
-    r = run_case("ep", tmp_path)
-    assert r["ok"], r
-
-
-def test_fsdp_matches_single_process(tmp_path):
-    r = run_case("fsdp", tmp_path)
-    assert r["ok"], r
-
-
-def test_fsdp_with_expert_parallel_matches_single_process(tmp_path):
-    r = run_case("fsdp_ep", tmp_path)
+@pytest.mark.parametrize("case", ["ep", "fsdp", "fsdp_ep", "muon", "ablations", "meta"])
+def test_distributed_matches_single_process(case, tmp_path):
+    r = run_case(case, tmp_path)
     assert r["ok"], r
 
 

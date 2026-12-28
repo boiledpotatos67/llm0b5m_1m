@@ -34,6 +34,8 @@ def hf_config(cfg, dtype, bos_id, eos_id):
 def hf_state_dict(model, dtype):
     out = {}
     for k, v in model.state_dict().items():
+        if k.startswith("mtp."):
+            continue
         v = v.detach().to("cpu", dtype)
         if k.endswith(expert_suffixes):
             base, name = k.rsplit(".", 1)
@@ -72,7 +74,20 @@ def save_shards(sd, out_dir, max_shard_gb):
         json.dump({"metadata": {"total_size": total}, "weight_map": weight_map}, f, indent=2)
 
 
+def check_exportable(cfg):
+    bad = []
+    if cfg.router != "softmax":
+        bad.append("sigmoid router (a3)")
+    if cfg.shared_experts:
+        bad.append("shared expert (a4)")
+    if "local" in cfg.attn_pattern:
+        bad.append("local attention (a5)")
+    if bad:
+        raise ValueError("the qwen3_moe export can't represent " + ", ".join(bad) + "; these need a custom model class (doc D5)")
+
+
 def export(model, out_dir, dtype="bfloat16", tokenizer=None, bos_id=151643, eos_id=151643, max_shard_gb=2.0):
+    check_exportable(model.cfg)
     os.makedirs(out_dir, exist_ok=True)
     for f in glob.glob(os.path.join(out_dir, "model*.safetensors*")):
         os.remove(f)

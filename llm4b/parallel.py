@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.distributed as dist
 
-from .model import MoE
+from .model import MoE, expert_suffixes
 
 
 @dataclass
@@ -72,7 +72,7 @@ def moe_modules(model):
 
 
 def expert_names(model):
-    return [n for n, _ in model.named_parameters() if n.endswith(("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"))]
+    return [n for n, _ in model.named_parameters() if n.endswith(expert_suffixes)]
 
 
 def expert_params(model):
@@ -108,6 +108,8 @@ def apply_fsdp(model, d, bf16_params=False):
     try:
         for layer in model.layers:
             fully_shard(layer, **kw)
+        for block in model.mtp or []:
+            fully_shard(block, **kw)
         fully_shard(model, **kw)
     except TypeError as e:
         if "ignored_params" in str(e):
@@ -158,6 +160,20 @@ def clip_grads(model, max_norm, d):
         for g in grads:
             g.mul_(coef.to(g.dtype))
     return total
+
+
+def update_router_bias(model, d):
+    # a3: push overloaded experts down and idle ones up, identically on every rank
+    layers = [m for m in moe_modules(model) if m.router == "sigmoid"]
+    if not layers:
+        return
+    counts = torch.stack([m.step_counts for m in layers])
+    if d.world > 1:
+        dist.all_reduce(counts)
+    with torch.no_grad():
+        for m, c in zip(layers, counts):
+            m.expert_bias += m.bias_speed * torch.sign(c.mean() - c)
+            m.step_counts.zero_()
 
 
 def full_state(model, d):

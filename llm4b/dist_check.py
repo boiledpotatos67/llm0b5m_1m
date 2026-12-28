@@ -9,8 +9,7 @@ import torch.distributed as dist
 from . import ckpt
 from . import parallel as par
 from .config import get_config
-from .model import MoETransformer
-from .train import build_optimizer, train_step
+from .train import build_model, make_optimizer, train_step
 
 rows, seq_len, lr = 2, 32, 1e-3
 
@@ -24,16 +23,9 @@ def mine(t, d):
     return t[d.rank * rows:(d.rank + 1) * rows].to(d.device)
 
 
-def build(cfg, d, seed=0):
-    torch.manual_seed(seed)
-    model = MoETransformer(cfg)
-    if d.ep > 1:
-        par.shard_experts(model, d)
-    model.to(d.device)
-    if d.mode == "fsdp":
-        par.apply_fsdp(model, d)
-    opt = build_optimizer(model, lr, 0.1, separate=par.expert_params(model) if d.ep > 1 else ())
-    return model, opt
+def build(cfg, d, seed=0, optimizer="adamw", init="cpu"):
+    model, _, _ = build_model(cfg, d, seed, init)
+    return model, make_optimizer(model, optimizer, lr, 0.1, d)
 
 
 def run(model, opt, cfg, d, steps):
@@ -42,14 +34,13 @@ def run(model, opt, cfg, d, steps):
         train_step(model, opt, [(mine(x, d), mine(y, d))], nullcontext(), None, 1.0, lr, d)
 
 
-def reference(cfg, d, steps):
-    torch.manual_seed(0)
-    ref = MoETransformer(cfg).to(d.device)
-    opt = build_optimizer(ref, lr, 0.1)
+def reference(cfg, d, steps, optimizer="adamw"):
+    single = par.Dist(device=d.device)
+    model, opt = build(cfg, single, optimizer=optimizer)
     for s in steps:
         x, y = make_batch(s, cfg, d.world)
-        train_step(ref, opt, [(x.to(d.device), y.to(d.device))], nullcontext(), None, 1.0, lr)
-    return {k: v.detach().cpu() for k, v in ref.state_dict().items()}
+        train_step(model, opt, [(x.to(d.device), y.to(d.device))], nullcontext(), None, 1.0, lr, single)
+    return {k: v.detach().cpu() for k, v in model.state_dict().items()}
 
 
 def max_diff(a, b):
@@ -57,8 +48,7 @@ def max_diff(a, b):
 
 
 def case_ep(cfg, d):
-    torch.manual_seed(0)
-    full = MoETransformer(cfg).to(d.device)
+    full, _ = build(cfg, par.Dist(device=d.device))
     model, _ = build(cfg, d)
     x, y = make_batch(0, cfg, d.world)
     full(x.to(d.device), y.to(d.device))[0].backward()
@@ -81,9 +71,9 @@ def case_ep(cfg, d):
     return {"max_diff": diff, "ok": diff < 1e-5}
 
 
-def case_train(cfg, d):
-    ref = reference(cfg, d, range(3))
-    model, opt = build(cfg, d)
+def case_train(cfg, d, optimizer="adamw"):
+    ref = reference(cfg, d, range(3), optimizer)
+    model, opt = build(cfg, d, optimizer=optimizer)
     run(model, opt, cfg, d, range(3))
     diff = max_diff(par.full_state(model, d), ref)
     return {"max_diff": diff, "ok": diff < 1e-4}
@@ -105,9 +95,18 @@ def case_dcp(cfg, d, out):
     return {"max_diff": diff, "ok": diff < 1e-5 and extra["step"] == 1}
 
 
+def case_meta(cfg, d):
+    model, opt = build(cfg, d, init="meta")
+    run(model, opt, cfg, d, range(2))
+    st = par.full_state(model, d)
+    finite = all(bool(torch.isfinite(v).all()) for v in st.values())
+    std = st["layers.0.self_attn.q_proj.weight"].std().item()
+    return {"max_diff": abs(std - cfg.init_std), "ok": finite and abs(std - cfg.init_std) < 0.005}
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--case", required=True, choices=["ep", "fsdp", "fsdp_ep", "dcp"])
+    ap.add_argument("--case", required=True, choices=["ep", "fsdp", "fsdp_ep", "dcp", "muon", "ablations", "meta"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="auto")
     a = ap.parse_args()
@@ -120,6 +119,12 @@ def main():
         res = case_ep(cfg, d)
     elif a.case == "dcp":
         res = case_dcp(cfg, d, a.out)
+    elif a.case == "meta":
+        res = case_meta(cfg, d)
+    elif a.case == "muon":
+        res = case_train(cfg, d, "muon")
+    elif a.case == "ablations":
+        res = case_train(get_config("tiny_test", "a2_mtp,a3_sigmoid_bias", aux_loss_coef=0.0, shared_experts=1), d)
     else:
         res = case_train(cfg, d)
     res.update(case=a.case, world=d.world, device=str(d.device))
