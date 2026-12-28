@@ -9,6 +9,68 @@ Conventions:
 
 ---
 
+## 0b. Current workflow (read this first)
+
+This is how sessions actually run now. It replaces the token-based setup cells in section 2: the repo is public, so no GitHub token is needed. The package is `llm0b_0m`.
+
+### Every new session (a new machine: code, packages and /content data are gone; Drive is kept)
+Cell 1 (Python):
+```python
+from google.colab import drive, userdata
+import os
+drive.mount("/content/drive")
+try:
+    os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+except Exception:
+    print("no HF_TOKEN secret, public downloads still work")
+os.environ["RUNS"] = RUNS = "/content/drive/MyDrive/llm4b/runs"
+os.environ["PYTHONUNBUFFERED"] = "1"
+```
+Cell 2 (bash):
+```bash
+%%bash
+set -e
+[ -d /content/llm0b5m_1m ] || git clone https://github.com/boiledpotatos67/llm0b5m_1m /content/llm0b5m_1m
+cd /content/llm0b5m_1m && git pull
+pip install -q -r requirements.txt fasttext-predict
+mkdir -p $RUNS
+```
+Cell 3:
+```python
+%cd /content/llm0b5m_1m
+![ -d /content/data_1b ] || cp -r /content/drive/MyDrive/llm4b/data_1b /content/
+!nvidia-smi --query-gpu=memory.used,memory.total --format=csv
+```
+After **Runtime → Restart session** (same machine), run only Cell 1 and `%cd /content/llm0b5m_1m`.
+
+### The 1B pretraining run (resumes automatically from the latest checkpoint)
+```python
+!PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python -m llm0b_0m.train --preset micro_0p1b --data_dir /content/data_1b --out_dir $RUNS/main_1b --micro_batch 16 --train_tokens 1e9 --warmup_steps 200 --save_every 100 --keep_checkpoints 2 --max_hours 3.5
+```
+**Expect:**
+- The header shows `steps=3814` and `epochs=1.00`.
+- On a resume it prints `resumed from step N`.
+- About 27 s per step, about 9,700 tok/s, about 10–11 GB of GPU memory.
+
+### Rules learned the hard way
+- **Never run GPU code inside the notebook before training** (loading a model, `import torch` GPU checks). The notebook keeps that memory and training runs out of memory. Use `python -m` tools (such as `route_check` below), or restart the session first.
+- **Set `--max_hours` to the runtime you have left minus about 15 minutes.** Never change `--train_tokens`, `--micro_batch` or `--preset` between sessions.
+- **Don't `git pull` while a training cell is running.**
+- **Checkpoints save every 100 steps** (about 45 minutes on a T4), so a disconnect loses at most that much.
+
+### Routing health (run after training stops)
+```python
+!python -m llm0b_0m.route_check --ckpt $RUNS/main_1b
+```
+One line per MoE layer. Healthy by about step 1000: every layer `max/mean` below 3 and `min/mean` above 0.1.
+
+### Where everything is
+- Smoke tests: steps 3–8 (done 2026-12-28).
+- 1B data: step 9 (done; kept on Drive at `/content/drive/MyDrive/llm4b/data_1b`).
+- Post-training on Qwen3-0.6B-Base: section 20.
+- Can the 100M model genuinely reason (tiny thinker): section 22.
+- Project memory for handing over to a new chat: `docs/llm_training_project_memory.jsonl`.
+
 ## 0. Once, on your Mac
 
 1. Push the latest code: `git push`.
