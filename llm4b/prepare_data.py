@@ -1,8 +1,5 @@
 """Stream a Hugging Face dataset, tokenize with the Qwen3 tokenizer, write uint32 shards.
-
-  python -m llm4b.prepare_data --out_dir data --train_tokens 1e9
-
-Writes data/val_000.bin, data/train_000.bin, data/train_001.bin, ... and data/meta.json.
+python -m llm4b.prepare_data --out_dir data --train_tokens 1e9
 """
 import argparse
 import itertools
@@ -52,7 +49,7 @@ def main():
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
-    tok.model_max_length = int(1e12)                  # we handle long documents ourselves
+    tok.model_max_length = int(1e12) 
     eos = tok.convert_tokens_to_ids("<|endoftext|>")
     if not isinstance(eos, int) or eos < 0:
         raise SystemExit("tokenizer has no <|endoftext|> token")

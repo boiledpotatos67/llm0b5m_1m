@@ -5,7 +5,6 @@ import time
 
 
 class SpikeGuard:
-    # doc 17: loss above factor x moving average for patience steps, or a broken gradient, means roll back
     def __init__(self, factor=1.5, patience=200, warmup=100, beta=0.99):
         self.factor, self.patience, self.warmup, self.beta = factor, patience, warmup, beta
         self.ema, self.n, self.bad = None, 0, 0

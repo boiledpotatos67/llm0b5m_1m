@@ -10,7 +10,6 @@ from . import ckpt
 
 
 def pin(run_dir, step=None, label="pin"):
-    # doc 17: gate checkpoints and release candidates are copied out of reach of --keep_checkpoints
     run_dir = os.path.abspath(run_dir)
     if step is None:
         src = ckpt.resolve(run_dir)

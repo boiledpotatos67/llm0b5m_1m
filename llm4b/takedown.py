@@ -30,7 +30,6 @@ def runs_using(data_dir, runs_root):
 
 
 def takedown(data_dir, runs_root, reason, dry_run=False):
-    # doc 14: remove a source and record which runs and checkpoints were trained on it
     data_dir = os.path.abspath(data_dir)
     affected = runs_using(data_dir, runs_root) if runs_root else []
     checkpoints = {r: sorted(os.path.basename(p) for p in glob.glob(os.path.join(r, "step_*.pt")) +

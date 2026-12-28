@@ -5,7 +5,6 @@ from .run_config import load_yaml, parse_value, set_path, split_overrides, truth
 
 
 def enabled(kind, cfg, overrides=()):
-    # doc 7.3 precedence: environment variable > command-line override > config file
     var = f"LLM4B_DISABLE_{kind.upper()}"
     if os.environ.get(var, "").strip().lower() in truthy_words:
         return False, f"env {var}"
