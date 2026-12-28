@@ -393,7 +393,162 @@ To pin automatically when certain steps are saved, add `--pin_steps 999,1999` to
 
 **Send me:** the bench output (it includes the GPU name), and the dense control's `val ce` next to `abl_base`.
 
-## 20. Coming in later batches
+## 20. Post-training: SFT → distillation → forced RL → self-RL (batches 6–7)
 
-- **Batch 6:** SFT and distillation on Colab, starting from a small open base (Qwen3-0.6B-Base). The chat shows `Thinking...`.
-- **Batch 7:** RL with a code sandbox (Colab Pro recommended).
+We start from **Qwen3-0.6B-Base**, imported into our own model code: a 100M model trained on Colab is too weak to show what SFT and RL do. The code path is the same one the 4B model will use. On one T4, keep `--ac full` on (activation checkpointing) and expect the times below. `nvidia-smi` shows memory use. Every stage writes `latest.pt` into its `--out` folder, so `python -m llm4b.chat <folder>` works on any of them.
+
+### 20.1 Update and run the new tests
+```bash
+cd /content/llm0b5m_1m && git pull
+pip install -q -r requirements.txt
+pytest -q tests/test_post.py
+```
+**Expect:** `22 passed`. If something fails, paste the whole failure to me.
+
+### 20.2 Smoke test on your pretrained micro model (2 minutes)
+```bash
+python -m llm4b.sft --init runs/micro --out runs/post/micro_sft --n 200 --steps 20 --max_len 1024 --think_budget 768 --grad_accum 2
+```
+**What it does:** runs the full SFT path end to end (data download, filters, masked loss, saving). The answers will be nonsense; the point is that it runs and the loss goes down. Use your own pretraining output folder if it isn't `runs/micro`.
+
+### 20.3 Import the open base model
+```bash
+python -m llm4b.import_hf --repo Qwen/Qwen3-0.6B-Base --out runs/post/base --check
+python -m llm4b.chat runs/post/base "The capital of France is" --raw --max_new_tokens 20
+```
+**Expect:** `import parity max_diff=… ok` (below 2e-3). Our model reproduces HF's logits, so the weights mapped correctly. The raw completion should be sensible English.
+
+### 20.4 SFT (about 1 hour on a T4)
+```bash
+python -m llm4b.sft --init runs/post/base --out runs/post/sft --n 4000 --think_ratio 0.6 --steps 300 \
+  --max_len 4096 --think_budget 3072 --batch_size 1 --grad_accum 16 --lr 1e-5
+```
+**What it does:** mixes 60% thinking examples (open-r1/Mixture-of-Thoughts) with 40% non-thinking chat (smoltalk), drops bad examples, and trains only on assistant tokens.
+**Watch:**
+- The `filters:` line shows how many examples each filter dropped (`too_long`, `repeated_spans`, …).
+- `loss` should fall from about 1.5 to below 1.0.
+- `gnorm` should stay finite.
+
+To stop early and still save, run `touch runs/post/sft/STOP`. If you run out of memory, use `--max_len 2048 --think_budget 1536`.
+
+### 20.5 Chat with it
+```bash
+python -m llm4b.chat runs/post/sft "A train travels 60 km in 45 minutes. What is its speed in km/h?"
+python -m llm4b.chat runs/post/sft "Say hi in five words." --no-think
+```
+**Expect:** a dim `Thinking...` block, `...done thinking.`, then the answer. `--no-think` skips the thinking block.
+
+### 20.6 Loop detector: sample, label, calibrate
+```bash
+python -m llm4b.loop_detector sample --ckpt runs/post/sft --out runs/post/loop_samples.jsonl --limit 30 --n 4
+# open the file and set "loop": true / false on each row (aim for 100+ rows over time)
+python -m llm4b.loop_detector calibrate --labels runs/post/loop_samples.jsonl --min_precision 0.95
+```
+**What it does:** picks the span length and repeat count with the best recall at ≥95% precision. Put the `best:` values into `loop_detector.span_tokens` and `min_repeats` in the config.
+
+### 20.7 On-policy distillation with stop supervision (about 40 minutes)
+```bash
+python -m llm4b.opd --init runs/post/sft --out runs/post/opd --teacher Qwen/Qwen3-0.6B \
+  --steps 100 --prompts_per_step 2 --n 4 --max_new_tokens 1024 --lr 1e-6
+```
+**What it does:** the student samples answers, the teacher scores every token, and the student is trained to lower reverse KL to the teacher. When the student finds the right math answer early but keeps thinking, a shortened copy (the thinking cut just after the answer first appears) is added as an SFT example. That is stop supervision.
+**Watch:**
+- `kl` should go down.
+- `stop_examples` and `buffer` show stop supervision working.
+
+On a bigger GPU, use a stronger teacher such as `Qwen/Qwen3-4B`.
+
+### 20.8 Audit the verifiers before any RL
+```bash
+python -m llm4b.audit verifiers
+```
+**Expect:** `verifier audit PASS`. This checks that every secure-code reference passes, every vulnerable variant and empty answer fails, and the math checker gets its known cases right. **Do not run RL if this fails:** RL learns to exploit a broken verifier.
+
+### 20.9 Forced RL (DAPO) with fixed verifiers
+First run (about 1 hour, small settings):
+```bash
+python -m llm4b.rl --config configs/post_colab.yaml --init runs/post/opd --out runs/post/rl \
+  --post_training.rl.steps=40 --post_training.rl.group_size=4 --post_training.rl.groups_per_step=2 \
+  --post_training.rl.max_response_tokens=768 --post_training.rl.eval_every=10 --post_training.rl.dev_limit=16
+```
+**What it does:** samples a group of answers per task across math (GSM8K), code (MBPP in the sandbox), secure code (8 CWE tasks with static checks) and instruction constraints.
+- Rewards: 1 for correct, 0 for wrong, −0.5 for loops; truncated answers are masked out.
+- Groups where every answer gets the same reward are skipped (dynamic sampling).
+- Updates use clip-higher with a token-level loss.
+
+**Watch these columns in the log:**
+- `reward` and `correct` should rise slowly.
+- `useful`: groups with a learning signal. If it stays 0, the tasks are too hard or too easy.
+- `loop_rate`, `truncated`: should not grow.
+- `clip_frac`: a few percent is normal.
+- `dev_acc`: printed every `eval_every` steps; a new best writes `best.pt`.
+- `incident:` lines (executor errors, premature conclusions) also go to `incidents.jsonl`.
+
+**Off switches:** any one of these stops RL.
+```bash
+LLM4B_DISABLE_RL=1 python -m llm4b.rl ...           # prints "forced rl is off (env ...)"
+python -m llm4b.rl ... --post_training.rl.enabled=false
+touch runs/post/rl/STOP_RL                           # live stop: reverts latest.pt to best.pt and logs an incident
+```
+The secure-code tasks run their tests with your installed Python inside the sandbox. The sandbox is best effort (resource limits, no sockets, and a network namespace when `unshare` works); it is not a security boundary.
+
+### 20.10 Human review of the verifier (validation gate)
+```bash
+python -m llm4b.audit review --rollouts runs/post/rl/rollouts.jsonl --n 150 --out runs/post/review.csv
+# download review.csv, fill human_correct with 1 or 0, upload it back
+python -m llm4b.audit agreement --file runs/post/review.csv
+```
+**Gate:** agreement ≥ 0.90 and verifier false passes ≤ 2%. If it fails, show me the rows where you and the verifier disagree.
+
+### 20.11 Self-RL (off by default)
+```bash
+python -m llm4b.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self
+# prints: self-rl is off (config) ...
+python -m llm4b.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self \
+  --post_training.self_rl.enabled=true --post_training.self_rl.steps=20 --post_training.self_rl.group_size=4
+```
+**What it does:** the model writes small programs. A program becomes a task only if both of these hold:
+- The sandbox runs it twice with the same output (no imports, no randomness).
+- The model solves it between 20% and 80% of the time.
+
+Training mixes in 30% real tasks, and a circuit breaker checks a held-out dev set.
+
+**Deliberate breaker test** (do this once):
+```bash
+python -m llm4b.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self_cb \
+  --post_training.self_rl.enabled=true --post_training.self_rl.steps=2 \
+  --post_training.self_rl.circuit_breaker.eval_every_steps=1 --post_training.self_rl.circuit_breaker.max_heldout_drop_pts=-1
+cat runs/post/self_cb/incidents.jsonl; ls runs/post/self_cb
+```
+**Expect:**
+- `self_rl_circuit_breaker` in incidents.jsonl.
+- A `STOP_SELF_RL` file.
+- `latest.pt` reverted to `start.pt`.
+
+### 20.12 Export with the chat template and chat
+```bash
+python -m llm4b.export_hf --ckpt runs/post/rl/best.pt --out exports/qwen06b-rl --check
+python - <<'PY'
+from transformers import AutoTokenizer
+t = AutoTokenizer.from_pretrained("exports/qwen06b-rl")
+m = [{"role": "user", "content": "hi"}]
+print(repr(t.apply_chat_template(m, tokenize=False, add_generation_prompt=True)))
+print(repr(t.apply_chat_template(m, tokenize=False, add_generation_prompt=True, enable_thinking=False)))
+PY
+```
+**Expect:**
+- The parity check passes.
+- The second template output ends in `<think>\n\n</think>\n\n`, the same format our chat uses.
+
+If the export says the chat template anchor was not found, run `python -c "from llm4b.chat_format import write_template; write_template('exports/qwen06b-rl')"`.
+
+### 20.13 What to send me when something breaks
+- The exact command.
+- The last 30 lines of output.
+- The matching `*_log.jsonl` tail (`tail -5 runs/post/<stage>/*_log.jsonl`).
+- `incidents.jsonl` if it exists.
+
+## 21. Coming later (batch 8, after training)
+- **Eval suites:** reasoning, code, security, safety, loops, adversarial loops, premature conclusion, reliability (3 seeds at temperatures 0.6 and 0.0).
+- **Reports:** gate and release reports, scaling-law fit across 0.1B / 0.5B / 4B runs.
+- **Serving:** loop guard in serving and Weights & Biases logging.

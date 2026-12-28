@@ -483,3 +483,20 @@ def set_expert_impl(model, impl="auto", device=None, dtype=torch.bfloat16):
 def set_activation_checkpointing(model, mode="none", every=2):
     for i, layer in enumerate(model.layers):
         layer.ac = mode == "full" or (mode == "selective" and i % every == 0)
+
+
+# batch 8: mean ce over tokens that are not -100, smaller chunks for t4 memory
+from torch.utils.checkpoint import checkpoint as _ckpt
+
+
+def _masked_ce_chunk(h, w, y):
+    return F.cross_entropy(F.linear(h, w).float(), y, ignore_index=-100, reduction="sum")
+
+
+def chunked_cross_entropy(x, w, targets, chunk=2048):
+    h = x.reshape(-1, x.size(-1))
+    y = targets.reshape(-1)
+    total = h.new_zeros((), dtype=torch.float32)
+    for i in range(0, h.size(0), chunk):
+        total = total + _ckpt(_masked_ce_chunk, h[i:i + chunk], w, y[i:i + chunk], use_reentrant=False)
+    return total / (y != -100).sum().clamp(min=1)

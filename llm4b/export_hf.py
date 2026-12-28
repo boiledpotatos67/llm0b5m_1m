@@ -97,6 +97,8 @@ def export(model, out_dir, dtype="bfloat16", tokenizer=None, bos_id=151643, eos_
     with open(os.path.join(out_dir, "generation_config.json"), "w") as f:
         json.dump({"bos_token_id": bos_id, "eos_token_id": eos_id, "do_sample": True, "temperature": 0.6, "top_p": 0.95}, f, indent=2)
     if tokenizer is not None:
+        from .chat_format import chat_template
+        tokenizer.chat_template = chat_template
         tokenizer.save_pretrained(out_dir)
 
 
