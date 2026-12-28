@@ -106,6 +106,13 @@ def resolve(path):
     return path
 
 
+def read_config(path):
+    path = resolve(path)
+    if os.path.isdir(path):
+        return torch.load(os.path.join(path, "extra.pt"), map_location="cpu", weights_only=False)["config"]
+    return torch.load(path, map_location="cpu", weights_only=False, mmap=True)["config"]
+
+
 def load_model(path, device="cpu"):
     path = resolve(path)
     if os.path.isdir(path):
@@ -120,3 +127,26 @@ def load_model(path, device="cpu"):
         model = MoETransformer(ModelConfig(**ck["config"]))
         model.load_state_dict(ck["model"])
     return model.to(device).eval()
+
+
+def load_weights(model, full, d=None):
+    # copy full (unsharded) weights into a model of any layout: single, ddp, fsdp shards or ep slices
+    d = d or par.Dist()
+    missing = [n for n, _ in model.named_parameters() if n not in full]
+    if missing:
+        raise SystemExit(f"--init_from checkpoint is missing {len(missing)} weights, e.g. {missing[:3]}")
+    experts = set(par.expert_names(model)) if d.ep > 1 else set()
+    with torch.no_grad():
+        for k, t in list(model.named_parameters()) + list(model.named_buffers()):
+            if k not in full:
+                continue
+            src = full[k]
+            if k in experts:
+                el = src.shape[0] // d.ep
+                src = src[d.ep_rank * el:(d.ep_rank + 1) * el]
+            if hasattr(t, "to_local"):
+                parts = src.chunk(t.device_mesh.size(), dim=0)
+                r = t.device_mesh.get_local_rank()
+                src = parts[r] if r < len(parts) else src[:0]
+                t = t.to_local()
+            t.copy_(src.to(t.dtype))

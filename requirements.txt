@@ -3,4 +3,5 @@ numpy
 transformers>=4.51
 datasets>=3.0
 safetensors
+pyyaml
 pytest
