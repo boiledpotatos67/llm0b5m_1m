@@ -59,6 +59,8 @@ mkdir -p $RUNS
 
 **Cell 3: folder, data, GPU check**
 ```python
+import os
+assert os.environ.get("RUNS"), "RUNS is not set: run Cell 1 first"
 %cd /content/llm0b5m_1m
 ![ -d /content/data_1b ] || [ ! -d /content/drive/MyDrive/llm4b/data_1b ] || cp -r /content/drive/MyDrive/llm4b/data_1b /content/
 !nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv
@@ -156,7 +158,7 @@ This step uses only the CPU. On free Colab you can run it in a CPU runtime: Cell
 ## 10. The 1B pretraining run
 The same command every session; it resumes automatically.
 ```python
-!PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python -m llm0b_0m.train --preset micro_0p1b --data_dir /content/data_1b --out_dir $RUNS/main_1b --micro_batch 16 --train_tokens 1e9 --warmup_steps 200 --save_every 100 --keep_checkpoints 2 --max_hours 3.5
+!PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python -m llm0b_0m.train --preset micro_0p1b --data_dir /content/data_1b --out_dir /content/drive/MyDrive/llm4b/runs/main_1b --micro_batch 16 --train_tokens 1e9 --warmup_steps 200 --save_every 100 --keep_checkpoints 2 --max_hours 3.5
 ```
 **Expect:**
 - The header shows `steps=3814`, `windows=976,676`, `epochs=1.00`. On a resume it says `resumed from step N`.
@@ -167,6 +169,15 @@ The same command every session; it resumes automatically.
 **Our result:**
 - The first launch failed with an OOM, because a notebook cell was holding 4 GB of GPU memory.
 - After a session restart it started cleanly: step 0 loss 12.049, lr 5e-6, 9,680 tok/s, 10.0 GB.
+
+**Queue this cell right after the training cell.** It runs when training stops and forces Drive to finish uploading:
+```python
+!ls -la /content/drive/MyDrive/llm4b/runs/main_1b
+!tail -5 /content/drive/MyDrive/llm4b/runs/main_1b/train_log.txt
+from google.colab import drive
+drive.flush_and_unmount()
+```
+**Check on Drive:** within a minute of starting, `config_resolved.yaml` in `main_1b` shows the new time. After about 45 min, `step_0000099.pt` (1.22 GB) appears. If either doesn't happen, stop and check `--out_dir`.
 
 **After each session:**
 ```python
@@ -429,6 +440,7 @@ Lower `val ce` is better; compare every run against `abl_base`. A5 (local/global
 | `torch_dtype is deprecated` or the DCP "single process" warning | Harmless. |
 | 401/403 on `bigcode/the-stack-dedup` | Accept the terms on Hugging Face and add the `HF_TOKEN` secret. |
 | Session disconnected | Run section 2, then the same command; it resumes from the last checkpoint (at most about 45 min lost). |
+| Checkpoints missing on Drive after a session restart | `RUNS` wasn't set again, so `$RUNS/main_1b` became `/main_1b` on the machine's own disk, which is wiped when the runtime ends. Use the full Drive path in `--out_dir`. Cell 3 now stops if `RUNS` is empty. |
 | Drive full | Delete finished runs you don't need, such as `$RUNS/smoke` or `$RUNS/abl_*`, and use `--keep_checkpoints 1`. |
 
 ## 20. What to send when something breaks
