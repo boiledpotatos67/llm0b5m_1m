@@ -38,7 +38,7 @@ def run_case(case, out, nproc=2, timeout=300):
         return json.load(f)
 
 
-@pytest.mark.parametrize("case", ["ep", "fsdp", "fsdp_ep", "muon", "ablations", "meta"])
+@pytest.mark.parametrize("case", ["ep", "fsdp", "fsdp_ep", "muon", "ablations", "meta", "global_balance"])
 def test_distributed_matches_single_process(case, tmp_path):
     r = run_case(case, tmp_path)
     assert r["ok"], r

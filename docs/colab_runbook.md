@@ -302,10 +302,98 @@ os.environ["PYTHONUNBUFFERED"] = "1"
 - [ ] Step 12: `val ce` before and after decay
 - [ ] Step 13: memory and tok/s at 16k and 32k
 - [ ] Step 14: Kaggle pytest, FSDP run, export JSON
+- [ ] Step 18: cleaning report and decontamination log
+- [ ] Step 19: bench output, dense control val ce
 
-## 18. Coming in later batches
+## 18. Data cleaning (batch 4)
 
-- **Batch 4:** a cleaning step in `prepare_mix` (language ID, filters, dedup, PII scrub, decontamination).
-- **Batch 5:** one YAML master config and the RL off switches.
+Cleaning runs inside `prepare_mix`, before tokenizing, in the doc's order: language ID → heuristic filters → dedup → quality classifier → PII scrub → decontamination.
+- The `clean:` block at the top of a data config sets the defaults.
+- A `clean:` block inside a dataset entry overrides them.
+- Setting a step to `null` (or `false`) switches it off.
+
+| Step | What it removes or changes |
+|---|---|
+| `lang` | Documents not in the kept languages (fastText language ID) |
+| `gopher` | Too few or too many words, odd word lengths, many symbols or bullets, few English stop words |
+| `repetition` | Many repeated lines, paragraphs or n-grams; this also catches looping reasoning traces |
+| `code` | Code files with very long lines, little alphanumeric text, or auto-generated headers |
+| `minhash` | Exact and near-duplicate documents (word 5-grams, 14 bands × 8 rows) |
+| `quality` | Documents a classifier scores below the threshold (FineWeb-Edu classifier, int score ≥ 3) |
+| `pii` | Replaces emails, public IP addresses and secrets (private keys; AWS, GitHub, HF, Slack, Google and OpenAI-style keys) |
+| `decontam` | Documents sharing any 13-word sequence with an eval set in `configs/decontam.yaml`, including your hidden holdout |
+
+1. **Every session,** install the language-ID package: `!pip install -q fasttext-predict`
+2. **Optional hidden holdout:** put your private problems in `data/holdout/*.jsonl`, one JSON object per line with `prompt` and `answer`. `data/` is git-ignored, so upload the folder to Colab yourself.
+3. **Prepare with cleaning.** It's the same command as step 11. The first run downloads the eval sets, the language-ID model (about 1.2 GB) and the quality classifier. Allow 15–25 minutes on Colab.
+   ```
+   !python -m llm4b.prepare_mix --config configs/data_colab.yaml
+   ```
+4. **See what each filter removed:**
+   ```
+   !python -m llm4b.prepare_mix --config configs/data_colab.yaml --report
+   ```
+5. **Decontamination log** (sets indexed, item counts, too-short items, errors): `!cat /content/data_mix/decontam_log.json`
+6. **Takedown rehearsal.** This lists the runs and checkpoints trained on a source and deletes nothing:
+   ```
+   !python -m llm4b.takedown --data_dir /content/data_mix/code --runs $RUNS --reason "rehearsal" --dry_run
+   ```
+   Without `--dry_run`, it deletes that source's shards, marks the source removed in `manifest.json` and appends a record to `takedowns.jsonl`.
+
+What healthy output looks like:
+- Web keeps most documents, because FineWeb-Edu is already filtered.
+- PII replacements are above zero.
+- Decontamination removes only a handful of documents.
+- No eval set shows an `error` you didn't expect. Gated sets need their terms accepted first.
+
+These filters run in one Python process, which is fine for Colab-sized data. For the multi-trillion-token run, the same rules move to datatrove or NeMo Curator on a CPU cluster (doc §4).
+
+**Send me:** the `--report` output and `decontam_log.json`.
+
+## 19. Config files, switches, pinning, benchmarks (batch 5)
+
+**Train from one YAML file.** It covers everything from steps 5–13, and command-line flags still win:
+```
+!python -m llm4b.train --config configs/micro_colab.yaml
+!python -m llm4b.train --config configs/micro_colab.yaml --lr 5e-4
+!python -m llm4b.train --config configs/micro_colab.yaml --optim.lr=5e-4
+!python -m llm4b.train --config configs/micro_colab.yaml --model_set aux_loss_coef=0.02
+```
+- The second and third lines do the same thing: a normal flag, or the same value written as a config path.
+- `--model_set` changes a model field without editing the file.
+- Each run saves `config_resolved.yaml` (the file, the overrides and the final flags) in its folder.
+
+**RL switches (doc §7.3).** This shows whether a post-training job would run forced RL and self-RL, and why:
+```
+!python -m llm4b.switches --config configs/micro_colab.yaml
+!LLM4B_DISABLE_RL=1 python -m llm4b.switches --config configs/micro_colab.yaml
+!python -m llm4b.switches --config configs/micro_colab.yaml --post_training.self_rl.enabled=true
+```
+- Precedence: environment variable > command line > config file.
+- A `STOP_RL` or `STOP_SELF_RL` file in a run folder stops that stage. The post-training batches use these.
+
+**Dense control (doc §13).** `micro_dense`, `mini_dense` and `4b_dense` have every layer dense, sized to match the MoE presets' active compute:
+```
+!python -m llm4b.train --preset micro_dense --data_dir /content/data_1b --out_dir $RUNS/dense_ctrl --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50
+```
+Compare its final `val ce` with `abl_base` from step 10. At the same active compute, the MoE should come out lower.
+
+**Pin gate checkpoints (doc §17).** Pinned copies go to `pinned/` and are never deleted by `--keep_checkpoints`:
+```
+!python -m llm4b.pin --run $RUNS/main_1b --label G1
+```
+To pin automatically when certain steps are saved, add `--pin_steps 999,1999` to the train command.
+
+**Benchmark the expert kernels.** This prints tokens/s and memory for a full train step and for one MoE layer, for each expert path this GPU supports (loop everywhere, grouped on A100/L4/H100):
+```
+!python -m llm4b.bench --preset micro_0p1b --micro_batch 8 --seq_len 1024
+```
+
+**Global-batch balancing (A7).** `--ablation a7_global_balance` computes the load-balancing loss from expert counts summed across all GPUs. On one GPU it's identical to the baseline; it only changes multi-GPU runs.
+
+**Send me:** the bench output (it includes the GPU name), and the dense control's `val ce` next to `abl_base`.
+
+## 20. Coming in later batches
+
 - **Batch 6:** SFT and distillation on Colab, starting from a small open base (Qwen3-0.6B-Base). The chat shows `Thinking...`.
 - **Batch 7:** RL with a code sandbox (Colab Pro recommended).

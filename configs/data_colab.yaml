@@ -4,17 +4,28 @@ tokenizer: Qwen/Qwen3-0.6B-Base
 data_root: /content/data_mix
 val_tokens: 500000
 shard_tokens: 100000000
+clean:
+  lang: {keep: [eng_Latn], min_score: 0.65}
+  gopher: true
+  repetition: true
+  minhash: {num_perm: 112, bands: 14, ngram: 5}
+  pii: true
+  decontam: {sets: configs/decontam.yaml}
 sources:
   web:
-    - {dataset: HuggingFaceFW/fineweb-edu, config: sample-10BT, field: text, tokens: 40000000, license: odc-by}
+    - {dataset: HuggingFaceFW/fineweb-edu, config: sample-10BT, field: text, tokens: 40000000, license: odc-by,
+       clean: {quality: {model: HuggingFaceFW/fineweb-edu-classifier, min_int_score: 3}}}
   code:
-    - {dataset: bigcode/the-stack-dedup, data_dir: data/python, field: content, tokens: 15000000, fim_rate: 0.5, license: permissive-per-file}
+    - {dataset: bigcode/the-stack-dedup, data_dir: data/python, field: content, tokens: 15000000, fim_rate: 0.5,
+       license: permissive-per-file, clean: {lang: null, gopher: false, repetition: false, code: true}}
   math:
-    - {dataset: HuggingFaceTB/finemath, config: finemath-4plus, field: text, tokens: 8000000, license: odc-by}
+    - {dataset: HuggingFaceTB/finemath, config: finemath-4plus, field: text, tokens: 8000000, license: odc-by,
+       clean: {gopher: false}}
   docs:
     - {dataset: wikimedia/wikipedia, config: 20231101.en, field: text, tokens: 6000000, license: cc-by-sa-3.0}
   reasoning:
-    - {dataset: open-r1/Mixture-of-Thoughts, config: all, format: chat, field: messages, tokens: 6000000, license: check-card}
+    - {dataset: open-r1/Mixture-of-Thoughts, config: all, format: chat, field: messages, tokens: 6000000,
+       license: check-card, clean: {gopher: false}}
 stages:
   - {name: stage1, until: 0.7, weights: {web: 0.65, code: 0.20, math: 0.08, docs: 0.07}}
   - {name: stage2, until: 0.9, weights: {web: 0.55, code: 0.25, math: 0.12, docs: 0.08}}

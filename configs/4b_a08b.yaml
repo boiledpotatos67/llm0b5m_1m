@@ -1,0 +1,97 @@
+# doc section 9 master config, in the keys this code reads; command-line flags override anything here
+run: {name: 4b-a08b-v1, seed: 1234, output_dir: /data/runs/4b-a08b-v1, precision: bf16}
+
+model:
+  preset: 4b_a08b               # alt: 20b_a4b (appendix a)
+  tokenizer: Qwen/Qwen3-0.6B-Base
+  # only list fields that differ from the preset, e.g. moe: {balancing: {aux_loss_coef: 0.005}}
+
+ablations:                      # flip one at a time in phase 2
+  muon: false                   # a1
+  mtp: false                    # a2: depth 1, loss weight 0.3 -> 0.1
+  experts_128_top16: false      # a6
+  sigmoid_bias_balancing: false # a3: bias_update_speed 0.001, seq_aux 1e-4
+  shared_expert: false          # a4: 1 shared + 63 routed
+  local_global_attention: false # a5: [local, local, local, global], window 2048
+  global_balance: false         # a7: global-batch load balancing (qwen3-moe)
+
+optim:
+  name: adamw
+  lr: 1.0e-3                    # placeholder; sweep 3e-4..1.5e-3 in phase 2
+  weight_decay: 0.1
+  schedule: wsd
+  warmup_steps: 2000
+  decay_fraction: 0.10
+  grad_clip: 1.0
+  global_batch_tokens: 4194304
+  seq_len: 4096
+  micro_batch: 4
+
+parallel: {fsdp: true, expert_parallel: 8, activation_checkpointing: selective, init: meta, bf16_params: true}
+
+pretrain:
+  total_tokens: 2.0e+12         # decided at gates; planning range 2e12..5e12
+  data: configs/data_4b.yaml    # build from configs/data_colab.yaml with the full doc section 4 sources
+  decision_points: [1.0e+12, 2.0e+12]
+  decay_branch_tokens: 5.0e+10
+  long_context: {enabled: true, schedule: [{seq_len: 16384, tokens: 5.0e+10}, {seq_len: 32768, tokens: 5.0e+10}]}
+
+logging: {log_every: 10, eval_every: 1000, eval_batches: 40, save_every: 1000, keep_checkpoints: 10, pin_steps: ""}
+guard: {spike_factor: 1.5, spike_patience: 200, max_rollbacks: 3, rollback_lr_scale: 0.5}
+
+post_training:
+  dev_base: Qwen/Qwen3-1.7B-Base
+  sft:
+    enabled: true
+    think_ratio: 0.6
+    budgets: [1024, 4096, 16384]
+    filters: {max_repeated_span_tokens: 50, max_span_repeats: 2, require_final_answer: true, length_vs_difficulty: true}
+  opd:
+    enabled: true
+    teacher: Qwen/Qwen3-30B-A3B
+    loss: reverse_kl
+    cold_start_from: sft
+    stop_supervision: true
+  rl:                           # forced rl: external verifiers
+    enabled: true
+    algorithm: dapo
+    clip: {low: 0.2, high: 0.28}
+    group_size: 16
+    dynamic_sampling: true
+    token_level_loss: true
+    max_response_tokens: 16384
+    domains:
+      math: {weight: 0.35, verifier: math_equivalence}
+      code: {weight: 0.35, verifier: sandbox_unit_tests, min_tests: 5, require_all_pass: true}
+      secure_code: {weight: 0.15, verifier: [unit_tests, static_analyzers], require_code_present: true}
+      instructions: {weight: 0.15, verifier: constraint_checker}
+    rewards:
+      correct: 1.0
+      wrong: 0.0
+      truncated_no_loop: mask
+      loop_penalty: -0.5
+      efficiency_bonus: {enabled: false, max: 0.1, among_correct_only: true}
+    validation: {human_review_per_checkpoint: 150, min_reviewer_agreement: 0.90, max_verifier_false_pass: 0.02}
+  self_rl:
+    enabled: false              # master switch (env LLM4B_DISABLE_SELF_RL=1 overrides)
+    mode: code_selfplay
+    start_from: rl_final
+    anchor_real_fraction: 0.3
+    gate: {executor_validated: true, solve_rate_band: [0.2, 0.8], dedup: true, decontaminate: true}
+    max_iterations: 5
+    circuit_breaker: {eval_every_steps: 50, max_heldout_drop_pts: 1.5, max_loop_rate: 0.02, action: disable_and_revert}
+
+loop_detector:
+  mode: monitor
+  scope: think_only
+  exclude: [code_blocks, math, tables]
+  span_tokens: 50
+  min_repeats: 3
+  semantic: {enabled: true, similarity: 0.95, min_repeats: 3}
+  calibration: {labeled_set: data/loop_labels_500.jsonl, min_precision: 0.95}
+
+eval:
+  sampling_seeds: 3
+  temperatures: [0.6, 0.0]
+  splits: {checkpoint_selection: dev, gates: hidden_test}
+  suites: [base, reasoning, code, security, safety, loops, adversarial_loops, premature_conclusion, reliability]

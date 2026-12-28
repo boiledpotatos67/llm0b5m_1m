@@ -64,9 +64,9 @@ def apply_rope(q, k, cos, sin):
     return q * cos + rotate_half(q) * sin, k * cos + rotate_half(k) * sin
 
 
-def local_mask(t, past, window, device):
-    q = torch.arange(past, past + t, device=device)[:, None]
-    k = torch.arange(past + t, device=device)[None, :]
+def band_mask(qstart, t, kstart, kend, window, device):
+    q = torch.arange(qstart, qstart + t, device=device)[:, None]
+    k = torch.arange(kstart, kend, device=device)[None, :]
     return (k <= q) & (q - k < window)
 
 
@@ -90,24 +90,28 @@ class Attention(nn.Module):
         q, k = apply_rope(q, k, cos, sin)
         past = 0
         if cache is not None:
+            past = cache.get("pos", 0)
             if "k" in cache:
-                past = cache["k"].shape[2]
                 k = torch.cat([cache["k"], k], dim=2)
                 v = torch.cat([cache["v"], v], dim=2)
-            cache["k"], cache["v"] = k, v
+            # local layers only ever need the last window-1 keys again
+            keep = k.shape[2] if not self.window else max(self.window - 1, 0)
+            cut = max(k.shape[2] - keep, 0)
+            cache["k"], cache["v"], cache["pos"] = k[:, :, cut:], v[:, :, cut:], past + t
+        n = past + t
+        kstart = n - k.shape[2]
         rep = self.n_heads // self.n_kv
         if rep > 1:
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
-        n = past + t
         if self.window and n > self.window:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=local_mask(t, past, self.window, x.device))
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=band_mask(past, t, kstart, n, self.window, x.device))
         elif past == 0:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         elif t == 1:
             y = F.scaled_dot_product_attention(q, k, v)
         else:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=local_mask(t, past, n, x.device))
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=band_mask(past, t, kstart, n, n, x.device))
         return self.o_proj(y.transpose(1, 2).reshape(b, t, -1))
 
 
@@ -181,6 +185,7 @@ class MoE(nn.Module):
         e, d, h = cfg.n_experts, cfg.d_model, cfg.expert_hidden
         self.n_experts, self.top_k, self.norm_topk = e, cfg.top_k, cfg.norm_topk_prob
         self.router, self.bias_speed = cfg.router, cfg.bias_update_speed
+        self.balance_scope = getattr(cfg, "balance_scope", "micro")
         self.gate = nn.Linear(d, e, bias=False)
         self.gate_proj = nn.Parameter(torch.empty(e, h, d))
         self.up_proj = nn.Parameter(torch.empty(e, h, d))
@@ -213,7 +218,11 @@ class MoE(nn.Module):
             s = (scores / scores.sum(-1, keepdim=True)).view(batch, -1, e)
             hits = F.one_hot(idx, e).sum(1).view(batch, -1, e).float()
             return (hits.mean(1) * e / self.top_k * s.mean(1)).sum(-1).mean()
-        return e * (counts.float() / idx.numel() * scores.mean(0)).sum()
+        f = counts.float()
+        # a7: expert frequencies summed over every gpu (global-batch balancing, as in qwen3-moe)
+        if self.balance_scope == "global" and self.training and dist.is_available() and dist.is_initialized():
+            dist.all_reduce(f)
+        return e * (f / f.sum().clamp(min=1.0) * scores.mean(0)).sum()
 
     def experts(self, xs, counts):
         args = (xs, counts, self.gate_proj, self.up_proj, self.down_proj)
@@ -368,7 +377,7 @@ class MoETransformer(nn.Module):
 
     def forward(self, idx, targets=None, all_logits=False, cache=None):
         t = idx.shape[1]
-        start = cache[0]["k"].shape[2] if cache is not None and "k" in cache[0] else 0
+        start = cache[0].get("pos", 0) if cache is not None else 0
         cos, sin = self.rotary(start, t)
         x = self.embed_tokens(idx)
         aux = z = None

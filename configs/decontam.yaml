@@ -1,0 +1,11 @@
+# eval sets checked by decontamination; add any benchmark you report on, plus your hidden holdout
+ngram: 13
+sets:
+  - {name: gsm8k, dataset: openai/gsm8k, config: main, split: test, fields: [question, answer]}
+  - {name: math500, dataset: HuggingFaceH4/MATH-500, split: test, fields: [problem, solution]}
+  - {name: humaneval, dataset: openai/openai_humaneval, split: test, fields: [prompt, canonical_solution]}
+  - {name: mbpp, dataset: google-research-datasets/mbpp, config: full, split: test, fields: [text, code]}
+  - {name: arc_challenge, dataset: allenai/ai2_arc, config: ARC-Challenge, split: test, fields: [question]}
+  - {name: mmlu, dataset: cais/mmlu, config: all, split: test, fields: [question]}
+  - {name: aime_2024, dataset: HuggingFaceH4/aime_2024, split: train, fields: [problem, solution]}
+  - {name: hidden_holdout, path: data/holdout/*.jsonl, fields: [prompt, answer]}

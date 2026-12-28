@@ -2,20 +2,24 @@ import argparse
 import dataclasses
 import math
 import os
+import sys
 import time
 from contextlib import nullcontext
 
 import torch
 import torch.distributed as dist
+import yaml
 
 from . import ckpt
 from . import parallel as par
+from . import run_config
 from .config import get_config
 from .data import OnePass, TokenShards, batch_rng
 from .guard import SpikeGuard, log_incident
 from .mix import Mixture, load_spec
 from .model import MoETransformer, count_parameters, init_local, moe_layers, set_activation_checkpointing, set_expert_impl
 from .muon import Combined, Muon, muon_params
+from .pin import pin
 
 arch_free = ("name", "max_seq_len")
 
@@ -178,14 +182,16 @@ def compatible(saved, cfg):
         raise SystemExit(f"--init_from checkpoint has a different architecture ({', '.join(diff)})")
 
 
-def main():
-    ap = argparse.ArgumentParser()
+def build_parser():
+    ap = argparse.ArgumentParser(description="pretrain or continue training; flags override --config")
+    ap.add_argument("--config", default=None, help="yaml run config (doc section 9)")
     ap.add_argument("--preset", default="micro_0p1b")
     ap.add_argument("--ablation", default=None)
+    ap.add_argument("--model_set", action="append", default=[], help="override a model field, e.g. aux_loss_coef=0.02")
     ap.add_argument("--data_dir", default=None)
     ap.add_argument("--mix", default=None)
     ap.add_argument("--mix_stage", default=None)
-    ap.add_argument("--out_dir", required=True)
+    ap.add_argument("--out_dir", default=None)
     ap.add_argument("--seq_len", type=int, default=1024)
     ap.add_argument("--max_seq_len", type=int, default=None)
     ap.add_argument("--micro_batch", type=int, default=8)
@@ -207,6 +213,7 @@ def main():
     ap.add_argument("--eval_batches", type=int, default=20)
     ap.add_argument("--save_every", type=int, default=250)
     ap.add_argument("--keep_checkpoints", type=int, default=3)
+    ap.add_argument("--pin_steps", default="", help="comma list of steps whose checkpoints are kept forever")
     ap.add_argument("--max_hours", type=float, default=0)
     ap.add_argument("--spike_factor", type=float, default=1.5)
     ap.add_argument("--spike_patience", type=int, default=200)
@@ -224,10 +231,32 @@ def main():
     ap.add_argument("--fsdp_bf16_params", action="store_true")
     ap.add_argument("--sampler", default="onepass", choices=["onepass", "random"])
     ap.add_argument("--compile", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def parse_args(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ap = build_parser()
+    pre, _ = ap.parse_known_args(argv)
+    resolved, model = None, {}
+    if pre.config:
+        resolved, defaults, model, argv, unknown, _ = run_config.load(pre.config, argv)
+        for k in unknown:
+            print(f"warning: config key {k} is not used by training", flush=True)
+        ap.set_defaults(**defaults)
+    elif run_config.split_overrides(argv)[0]:
+        raise SystemExit("dotted overrides like --optim.lr=... need --config")
+    args = ap.parse_args(argv)
+    model = run_config.coerce_model({**model, **run_config.parse_sets(args.model_set)})
+    if not args.out_dir:
+        raise SystemExit("give --out_dir (or run.output_dir in the config)")
     if not args.data_dir and not args.mix:
         raise SystemExit("give --data_dir (one token folder) or --mix (a data config yaml)")
+    return args, model, resolved
 
+
+def main(argv=None):
+    args, model_over, resolved = parse_args(argv)
     d = par.setup(args.parallel, args.ep, args.device)
     dev = d.device
     os.makedirs(args.out_dir, exist_ok=True)
@@ -243,6 +272,11 @@ def main():
         if d.main:
             log_incident(args.out_dir, **kw)
 
+    if d.main:
+        with open(os.path.join(args.out_dir, "config_resolved.yaml"), "w") as f:
+            yaml.safe_dump({"config_file": args.config, "config": resolved, "model_overrides": model_over,
+                            "args": vars(args)}, f, sort_keys=False)
+
     precision = pick_precision(args.precision, dev)
     if d.mode == "fsdp" and precision == "fp16":
         raise SystemExit("fsdp mode has no fp16 loss scaling; use --precision bf16 (A100/L4/H100) or fp32 (T4)")
@@ -250,12 +284,16 @@ def main():
     amp = torch.autocast(dev.type, dtype=amp_dtype) if amp_dtype else nullcontext()
     scaler = torch.amp.GradScaler("cuda") if precision == "fp16" else None
 
-    cfg = get_config(args.preset, args.ablation, **({"max_seq_len": args.max_seq_len} if args.max_seq_len else {}))
+    overrides = dict(model_over)
+    if args.max_seq_len:
+        overrides["max_seq_len"] = args.max_seq_len
+    cfg = get_config(args.preset, args.ablation, **overrides)
     model, total, active = build_model(cfg, d, args.seed, args.init, args.ac, args.ac_every, args.fsdp_bf16_params)
     raw = model
     impl = set_expert_impl(raw, args.expert_impl, dev, amp_dtype or torch.float32)
     opt = make_optimizer(raw, args.optimizer, args.lr, args.weight_decay, d, fused=dev.type == "cuda")
     gstate = {"data_offset": 0, "lr_scale": 1.0, "rollbacks": 0}
+    pin_set = {int(s) for s in str(args.pin_steps).split(",") if s.strip()}
 
     def restore():
         if d.mode == "fsdp":
@@ -274,10 +312,11 @@ def main():
         extra = {"guard": dict(gstate)}
         if d.mode == "fsdp":
             ckpt.save_dcp(args.out_dir, step, raw, opt, cfg, vars(args), d, args.keep_checkpoints, extra)
-            return
-        if d.main:
+        elif d.main:
             ckpt.save_pt(args.out_dir, step, raw, opt, scaler, cfg, vars(args), args.keep_checkpoints, extra)
-        if d.world > 1:
+        if step in pin_set and d.main:
+            note(f"pinned {pin(args.out_dir, step, 'auto')}")
+        if d.mode != "fsdp" and d.world > 1:
             dist.barrier()
 
     def init_from(path, mode):
@@ -328,7 +367,8 @@ def main():
 
     note(f"preset={cfg.name} total={total / 1e6:.1f}M active={active / 1e6:.1f}M device={dev.type} amp={precision} "
          f"gpus={d.world} parallel={d.mode} ep={d.ep} optimizer={args.optimizer} schedule={args.schedule} "
-         f"experts={impl} ac={args.ac} init={args.init} seq_len={args.seq_len} grad_accum={accum} steps={steps}")
+         f"experts={impl} ac={args.ac} init={args.init} seq_len={args.seq_len} grad_accum={accum} steps={steps} "
+         f"data={args.data_dir or '-'} config={args.config or '-'}")
     if mixture:
         note(f"mix={args.mix} stage={args.mix_stage or 'scheduled'} samples_per_step={per_step}")
         for line in mixture.summary():
@@ -400,7 +440,7 @@ def main():
             stage_txt = f" | stage={mixture.stage(k)}" if mixture else ""
             note(f"step {step}/{steps} | loss {loss:.4f} ce {ce:.4f} aux {aux:.3f} z {z:.3f}{mtp_txt} | lr {lr:.2e} | gnorm {gn:.2f} "
                  f"| max/mean {mx:.2f} min/mean {mn:.2f} dead {dead} [{'ok' if ok else 'WATCH'}] | {rate:,.0f} tok/s{mem}{stage_txt}")
-            if mx > 3.0 or mn < 0.1:
+            if moe_layers(raw) and (mx > 3.0 or mn < 0.1):
                 collapse_since = step if collapse_since is None else collapse_since
                 if step - collapse_since >= 1000:
                     note(f"step {step}: routing unhealthy for {step - collapse_since} steps; consider a larger aux coefficient")

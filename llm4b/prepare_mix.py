@@ -8,6 +8,8 @@ import time
 import numpy as np
 
 from .chat_format import render
+from .clean import Cleaner, merge_clean, steps as clean_steps
+from .dedup import MinHashDedup
 from .fim import fim_join, fim_split
 from .mix import load_spec, num
 
@@ -64,19 +66,71 @@ def encode_docs(tok, texts, ids, fim_rate=0.0, rng=None):
         fim = bool(fim_rate) and len(t) >= 3 and rng.random() < fim_rate
         plan.append((fim, len(jobs)))
         jobs.extend(fim_split(t, rng) if fim else [t])
+    if not jobs:
+        return []
     enc = tok(jobs, add_special_tokens=False)["input_ids"]
     return [fim_join(enc[j], enc[j + 1], enc[j + 2], ids) if fim else list(enc[j]) + [ids["eos"]] for fim, j in plan]
 
 
-def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, docs_fn=doc_iter, batch_docs=256):
+class Shared:
+    # models and indexes loaded once and reused by every source
+    def __init__(self, root):
+        self.root, self._lid, self._scorers, self._decontam = root, None, {}, {}
+
+    def lid(self, cfg):
+        if self._lid is None:
+            from .quality import LanguageID
+            self._lid = LanguageID(cfg.get("repo", "facebook/fasttext-language-identification"), cfg.get("file", "model.bin"))
+        return self._lid
+
+    def scorer(self, cfg):
+        if cfg["model"] not in self._scorers:
+            from .quality import ScoreClassifier
+            self._scorers[cfg["model"]] = ScoreClassifier(cfg["model"])
+        return self._scorers[cfg["model"]]
+
+    def decontam(self, cfg):
+        path = (cfg or {}).get("sets", "configs/decontam.yaml") if isinstance(cfg, dict) else "configs/decontam.yaml"
+        if path not in self._decontam:
+            from .decontam import Decontaminator
+            self._decontam[path] = Decontaminator.cached(path, self.root)
+        return self._decontam[path]
+
+
+def make_cleaner(cfg, dedup, shared):
+    if not any(cfg.get(k) for k in clean_steps):
+        return None
+    return Cleaner(cfg, dedup=dedup if cfg.get("minhash") else None,
+                   decontam=shared.decontam(cfg["decontam"]) if cfg.get("decontam") else None,
+                   lid=shared.lid(cfg["lang"]) if cfg.get("lang") else None,
+                   scorer=shared.scorer(cfg["quality"]) if cfg.get("quality") else None)
+
+
+def revision_of(dataset):
+    try:
+        from huggingface_hub import HfApi
+        return HfApi().dataset_info(dataset).sha
+    except Exception:
+        return None
+
+
+def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, docs_fn=doc_iter, batch_docs=256,
+                   clean_defaults=None, shared=None, make=None):
     out = os.path.join(root, name)
     os.makedirs(out, exist_ok=True)
     for f in glob.glob(os.path.join(out, "*.bin")):
         os.remove(f)
+    shared = shared or Shared(root)
+    make = make or (lambda cfg, dedup: make_cleaner(cfg, dedup, shared))
     ids, rng = special_ids(tok), np.random.default_rng(seed)
     val, train = Writer(out, "val", shard_tokens), Writer(out, "train", shard_tokens)
-    need_val, stats = num(val_tokens), []
+    need_val, stats, dedup = num(val_tokens), [], None
     for ei, entry in enumerate(entries):
+        ccfg = merge_clean(clean_defaults, entry.get("clean"))
+        if ccfg.get("minhash") and dedup is None:
+            mh = ccfg["minhash"]
+            dedup = MinHashDedup(**(mh if isinstance(mh, dict) else {}))
+        cleaner = make(ccfg, dedup)
         budget, fim_rate = num(entry["tokens"]), float(entry.get("fim_rate", 0))
         min_len = num(entry.get("min_doc_tokens", 0))
         got = docs = batches = 0
@@ -84,6 +138,8 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
 
         def take(batch):
             nonlocal got, docs, need_val
+            if cleaner is not None:
+                batch = cleaner.process(batch)
             for doc in encode_docs(tok, batch, ids, fim_rate, rng):
                 if len(doc) < min_len:
                     continue
@@ -110,10 +166,15 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
             take(buf)
         if got < budget:
             print(f"warning: {entry['dataset']} ran out at {got:,} of {budget:,} tokens", flush=True)
-        stats.append({"dataset": entry["dataset"], "config": entry.get("config"), "data_dir": entry.get("data_dir"),
-                      "field": entry.get("field", "text"), "format": entry.get("format", "text"), "fim_rate": fim_rate,
-                      "min_doc_tokens": min_len, "budget": budget, "train_tokens": got, "docs": docs,
-                      "license": entry.get("license", "unrecorded")})
+        stats.append({"dataset": entry["dataset"], "url": f"https://huggingface.co/datasets/{entry['dataset']}",
+                      "revision": revision_of(entry["dataset"]) if docs_fn is doc_iter else None,
+                      "downloaded": time.strftime("%Y-%m-%d"), "config": entry.get("config"),
+                      "data_dir": entry.get("data_dir"), "field": entry.get("field", "text"),
+                      "format": entry.get("format", "text"), "fim_rate": fim_rate, "min_doc_tokens": min_len,
+                      "budget": budget, "train_tokens": got, "docs": docs,
+                      "license": entry.get("license", "unrecorded"),
+                      "opt_out": entry.get("opt_out", "follow the dataset's opt-out process"),
+                      "filters": ccfg, "clean": cleaner.report() if cleaner else None})
     val.flush()
     train.flush()
     meta = {"source": name, "entries": stats, "val_tokens": val.total, "train_tokens": train.total,
@@ -123,14 +184,43 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
     return meta
 
 
+def report(root):
+    with open(os.path.join(root, "manifest.json")) as f:
+        manifest = json.load(f)
+    for src, meta in manifest.items():
+        gone = " (removed)" if meta.get("removed") else ""
+        for e in meta["entries"]:
+            c = (e.get("clean") or {}).get("stats", {})
+            removed = sorted(((k, v) for k, v in c.items() if k not in ("seen", "kept")), key=lambda kv: -kv[1])
+            print(f"{src}{gone} | {e['dataset']}: kept {c.get('kept', e['docs']):,} of {c.get('seen', e['docs']):,} docs, "
+                  f"{e['train_tokens']:,} train tokens, license {e['license']}")
+            if removed:
+                print("    removed: " + ", ".join(f"{k}={v:,}" for k, v in removed))
+            pii = (e.get("clean") or {}).get("pii", {})
+            if pii:
+                print("    pii replaced: " + ", ".join(f"{k}={v:,}" for k, v in pii.items()))
+    log = os.path.join(root, "decontam_log.json")
+    if os.path.exists(log):
+        with open(log) as f:
+            d = json.load(f)
+        sets = {k: v for k, v in d.items() if isinstance(v, dict)}
+        print(f"decontamination: {d.get('method', '')}, {d.get('grams', 0):,} n-grams from {len(sets)} sets")
+        for k, v in sets.items():
+            print(f"    {k}: " + (f"error {v['error']}" if "error" in v else f"{v['items']:,} items, {v['too_short']:,} too short"))
+
+
 def main():
-    ap = argparse.ArgumentParser(description="download, tokenize and shard every source in a data config")
+    ap = argparse.ArgumentParser(description="download, clean, tokenize and shard every source in a data config")
     ap.add_argument("--config", required=True)
     ap.add_argument("--only", default=None, help="comma list of sources to rebuild")
     ap.add_argument("--data_root", default=None)
+    ap.add_argument("--report", action="store_true", help="print what each filter removed, then exit")
     a = ap.parse_args()
     spec = load_spec(a.config)
     root = a.data_root or spec["data_root"]
+    if a.report:
+        report(root)
+        return
     os.makedirs(root, exist_ok=True)
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(spec.get("tokenizer", "Qwen/Qwen3-0.6B-Base"))
@@ -138,10 +228,12 @@ def main():
     names = a.only.split(",") if a.only else every
     path = os.path.join(root, "manifest.json")
     manifest = json.load(open(path)) if os.path.exists(path) else {}
+    shared = Shared(root)
     for n in names:
         print(f"== {n}", flush=True)
         manifest[n] = prepare_source(n, spec["sources"][n], tok, root, spec.get("val_tokens", 1e6),
-                                     spec.get("shard_tokens", 1e8), seed=1234 + every.index(n))
+                                     spec.get("shard_tokens", 1e8), seed=1234 + every.index(n),
+                                     clean_defaults=spec.get("clean"), shared=shared)
         with open(path, "w") as f:
             json.dump(manifest, f, indent=2)
         print(f"{n}: train {manifest[n]['train_tokens']:,} val {manifest[n]['val_tokens']:,} tokens", flush=True)

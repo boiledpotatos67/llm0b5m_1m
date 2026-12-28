@@ -1,0 +1,15 @@
+# 100M rehearsal on one colab gpu; command-line flags override anything here
+run: {name: micro-colab, seed: 1234, output_dir: /content/drive/MyDrive/llm4b/runs/micro_cfg}
+model:
+  preset: micro_0p1b
+  # list only the fields you change from the preset, e.g. moe: {balancing: {aux_loss_coef: 0.02}}
+ablations: {muon: false, mtp: false, experts_128_top16: false, sigmoid_bias_balancing: false,
+            shared_expert: false, local_global_attention: false, global_balance: false}
+optim: {name: adamw, lr: 1.0e-3, weight_decay: 0.1, schedule: wsd, warmup_steps: 50, decay_fraction: 0.1,
+        grad_clip: 1.0, global_batch_tokens: 262144, seq_len: 1024, micro_batch: 16}
+parallel: {fsdp: false, expert_parallel: 1, activation_checkpointing: none}
+pretrain: {total_tokens: 50000000, data: configs/data_colab.yaml}
+logging: {log_every: 10, eval_every: 50, eval_batches: 20, save_every: 50, keep_checkpoints: 2, max_hours: 3.5}
+post_training:
+  rl: {enabled: true}
+  self_rl: {enabled: false}

@@ -106,7 +106,7 @@ def case_meta(cfg, d):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--case", required=True, choices=["ep", "fsdp", "fsdp_ep", "dcp", "muon", "ablations", "meta"])
+    ap.add_argument("--case", required=True, choices=["ep", "fsdp", "fsdp_ep", "dcp", "muon", "ablations", "meta", "global_balance"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="auto")
     a = ap.parse_args()
@@ -123,6 +123,9 @@ def main():
         res = case_meta(cfg, d)
     elif a.case == "muon":
         res = case_train(cfg, d, "muon")
+    elif a.case == "global_balance":
+        # aux loss stays on: global balancing makes the sharded loss equal the single-process loss
+        res = case_train(get_config("tiny_test", "a7_global_balance"), d)
     elif a.case == "ablations":
         res = case_train(get_config("tiny_test", "a2_mtp,a3_sigmoid_bias", aux_loss_coef=0.0, shared_experts=1), d)
     else:

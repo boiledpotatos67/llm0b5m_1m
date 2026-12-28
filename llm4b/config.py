@@ -33,6 +33,7 @@ class ModelConfig:
     sliding_window: int = 2048
     mtp_depth: int = 0
     mtp_loss_weight: float = 0.3
+    balance_scope: str = "micro"
 
     def __post_init__(self):
         assert self.n_heads % self.n_kv_heads == 0, "n_heads must be a multiple of n_kv_heads"
@@ -41,6 +42,7 @@ class ModelConfig:
         assert self.router in ("softmax", "sigmoid")
         assert self.attn_pattern and set(self.attn_pattern) <= {"global", "local"}
         assert self.mtp_depth >= 0 and self.shared_experts >= 0
+        assert self.balance_scope in ("micro", "global")
 
 
 presets = {
@@ -52,6 +54,10 @@ presets = {
     "20b_a4b": dict(d_model=2560, n_layers=34, dense_ffn_hidden=8192, n_heads=20, n_kv_heads=4, n_experts=48,
                     expert_hidden=1536),
 }
+# doc 13 dense controls: every layer dense with ffn = top_k x expert_hidden, so active compute matches the moe preset
+presets["micro_dense"] = dict(presets["micro_0p1b"], dense_layers=list(range(6)))
+presets["mini_dense"] = dict(presets["mini_0p5b"], dense_layers=list(range(12)))
+presets["4b_dense"] = dict(presets["4b_a08b"], dense_layers=list(range(25)))
 
 
 def ablation_overrides(name, kw):
@@ -62,6 +68,7 @@ def ablation_overrides(name, kw):
         "a4_shared_expert": dict(shared_experts=1, n_experts=e - 1),
         "a5_local_global": dict(attn_pattern=["local", "local", "local", "global"]),
         "a6_fine_experts": dict(n_experts=e * 2, top_k=k * 2, expert_hidden=h // 2),
+        "a7_global_balance": dict(balance_scope="global"),
     }
     if name not in table:
         raise KeyError(f"unknown ablation {name}; choose from {sorted(table)} (a1 muon is --optimizer muon)")
