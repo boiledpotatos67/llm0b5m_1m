@@ -44,7 +44,7 @@ def setup(mode="ddp", ep=1, device="auto"):
         dev = torch.device("cuda", local)
     else:
         dev = torch.device(device)
-    dist.init_process_group("nccl" if device == "cuda" else "gloo")
+    dist.init_process_group("nccl" if device == "cuda" else "gloo", device_id=torch.device("cuda", local) if device == "cuda" else None)
     d = Dist(rank=rank, world=world, local=local, mode=mode, ep=ep, device=dev)
     if mode == "fsdp":
         from torch.distributed.device_mesh import init_device_mesh

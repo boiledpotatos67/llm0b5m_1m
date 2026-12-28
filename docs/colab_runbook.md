@@ -470,6 +470,7 @@ try:
 except Exception:
     print("no HF_TOKEN secret, public downloads still work")
 os.environ["PYTHONUNBUFFERED"] = "1"
+os.environ["OMP_NUM_THREADS"] = str(max(1, os.cpu_count() // 2))
 ```
 ```python
 !git clone https://github.com/boiledpotatos67/llm0b5m_1m /kaggle/working/llm0b5m_1m || (cd /kaggle/working/llm0b5m_1m && git pull)
