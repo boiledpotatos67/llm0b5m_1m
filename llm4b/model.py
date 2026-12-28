@@ -1,71 +1,85 @@
 import math
-from contextlib import nullcontext
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+align = 16
 
-def full_precision(device_type):
-    if device_type in ("cuda", "cpu"):
-        return torch.autocast(device_type=device_type, enabled=False)
-    return nullcontext()
+
+def compute_dtype(x):
+    try:
+        if torch.is_autocast_enabled(x.device.type):
+            return torch.get_autocast_dtype(x.device.type)
+    except (RuntimeError, TypeError):
+        pass
+    return x.dtype
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, dim, eps):
+    def __init__(self, dim, eps=1e-6):
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
-        dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * x.to(dtype)
+        dt = x.dtype
+        h = x.float()
+        h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)
+        return self.weight * h.to(dt)
 
 
 class RotaryEmbedding(nn.Module):
-    def __init__(self, head_dim, theta, max_seq_len):
+    def __init__(self, head_dim, theta):
         super().__init__()
-        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
-        freqs = torch.outer(torch.arange(max_seq_len, dtype=torch.float32), inv_freq)
-        emb = torch.cat([freqs, freqs], dim=-1)
-        self.register_buffer("cos", emb.cos(), persistent=False)
-        self.register_buffer("sin", emb.sin(), persistent=False)
+        self.head_dim, self.theta = head_dim, theta
+        self.register_buffer("inv_freq", torch.empty(head_dim // 2), persistent=False)
+        self.reset()
+
+    def reset(self):
+        idx = torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=self.inv_freq.device)
+        with torch.no_grad():
+            self.inv_freq.copy_(1.0 / (self.theta ** (idx / self.head_dim)))
 
     def forward(self, start, length):
-        return self.cos[start:start + length], self.sin[start:start + length]
+        dev = self.inv_freq.device
+        with torch.autocast(dev.type, enabled=False):
+            t = torch.arange(start, start + length, device=dev, dtype=torch.float32)
+            f = torch.outer(t, self.inv_freq.float())
+            emb = torch.cat([f, f], dim=-1)
+            return emb.cos(), emb.sin()
 
 
 def rotate_half(x):
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat([-x2, x1], dim=-1)
+    a, b = x.chunk(2, dim=-1)
+    return torch.cat([-b, a], dim=-1)
 
 
-def apply_rope(x, cos, sin):
-    return x * cos + rotate_half(x) * sin
+def apply_rope(q, k, cos, sin):
+    cos, sin = cos.to(q.dtype)[None, None], sin.to(q.dtype)[None, None]
+    return q * cos + rotate_half(q) * sin, k * cos + rotate_half(k) * sin
 
 
 class Attention(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.n_heads, self.n_kv_heads, self.head_dim = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
-        self.q_proj = nn.Linear(cfg.d_model, cfg.n_heads * cfg.head_dim, bias=False)
-        self.k_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, bias=False)
-        self.v_proj = nn.Linear(cfg.d_model, cfg.n_kv_heads * cfg.head_dim, bias=False)
-        self.o_proj = nn.Linear(cfg.n_heads * cfg.head_dim, cfg.d_model, bias=False)
-        self.q_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps) if cfg.qk_norm else nn.Identity()
-        self.k_norm = RMSNorm(cfg.head_dim, cfg.rms_norm_eps) if cfg.qk_norm else nn.Identity()
+        self.n_heads, self.n_kv, self.hd = cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+        d = cfg.d_model
+        self.q_proj = nn.Linear(d, self.n_heads * self.hd, bias=False)
+        self.k_proj = nn.Linear(d, self.n_kv * self.hd, bias=False)
+        self.v_proj = nn.Linear(d, self.n_kv * self.hd, bias=False)
+        self.o_proj = nn.Linear(self.n_heads * self.hd, d, bias=False)
+        self.q_norm = RMSNorm(self.hd, cfg.rms_norm_eps)
+        self.k_norm = RMSNorm(self.hd, cfg.rms_norm_eps)
 
     def forward(self, x, cos, sin, cache=None):
         b, t, _ = x.shape
-        q = self.q_norm(self.q_proj(x).view(b, t, self.n_heads, self.head_dim)).transpose(1, 2)
-        k = self.k_norm(self.k_proj(x).view(b, t, self.n_kv_heads, self.head_dim)).transpose(1, 2)
-        v = self.v_proj(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
-        q = apply_rope(q, cos, sin).to(v.dtype)
-        k = apply_rope(k, cos, sin).to(v.dtype)
+        q = self.q_norm(self.q_proj(x).view(b, t, self.n_heads, self.hd)).transpose(1, 2)
+        k = self.k_norm(self.k_proj(x).view(b, t, self.n_kv, self.hd)).transpose(1, 2)
+        v = self.v_proj(x).view(b, t, self.n_kv, self.hd).transpose(1, 2)
+        q, k = apply_rope(q, k, cos, sin)
         past = 0
         if cache is not None:
             if "k" in cache:
@@ -73,8 +87,8 @@ class Attention(nn.Module):
                 k = torch.cat([cache["k"], k], dim=2)
                 v = torch.cat([cache["v"], v], dim=2)
             cache["k"], cache["v"] = k, v
-        if self.n_kv_heads != self.n_heads:
-            rep = self.n_heads // self.n_kv_heads
+        rep = self.n_heads // self.n_kv
+        if rep > 1:
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
         if past == 0:
@@ -84,110 +98,179 @@ class Attention(nn.Module):
         else:
             mask = torch.ones(t, past + t, dtype=torch.bool, device=x.device).tril(diagonal=past)
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-        return self.o_proj(y.transpose(1, 2).reshape(b, t, self.n_heads * self.head_dim))
+        return self.o_proj(y.transpose(1, 2).reshape(b, t, -1))
 
 
 class DenseMLP(nn.Module):
-    def __init__(self, d_model, hidden):
+    def __init__(self, d, h):
         super().__init__()
-        self.gate_proj = nn.Linear(d_model, hidden, bias=False)
-        self.up_proj = nn.Linear(d_model, hidden, bias=False)
-        self.down_proj = nn.Linear(hidden, d_model, bias=False)
+        self.gate_proj = nn.Linear(d, h, bias=False)
+        self.up_proj = nn.Linear(d, h, bias=False)
+        self.down_proj = nn.Linear(h, d, bias=False)
 
     def forward(self, x):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+def gmm(a, b, offs):
+    fn = getattr(torch, "_grouped_mm", None) or F.grouped_mm
+    return fn(a, b, offs=offs)
+
+
+def gmm_reference(a, b, offs):
+    outs, start = [], 0
+    for g, end in enumerate(offs.tolist()):
+        outs.append(a[start:end] @ b[g])
+        start = end
+    return torch.cat(outs)
+
+
+def loop_experts(xs, counts, wg, wu, wd):
+    outs = []
+    for e, chunk in enumerate(xs.split(counts.tolist())):
+        h = F.silu(F.linear(chunk, wg[e])) * F.linear(chunk, wu[e])
+        outs.append(F.linear(h, wd[e]))
+    return torch.cat(outs)
+
+
+def grouped_experts(xs, counts, wg, wu, wd, mm=gmm):
+    dt = compute_dtype(xs)
+    n, e = xs.shape[0], counts.numel()
+    # each expert's rows padded to a multiple of 16 (min 16) for the kernel
+    padded = ((counts + align - 1) // align).clamp(min=1) * align
+    ends = padded.cumsum(0)
+    first = counts.cumsum(0) - counts
+    owner = torch.repeat_interleave(torch.arange(e, device=xs.device), counts, output_size=n)
+    pos = (ends - padded)[owner] + torch.arange(n, device=xs.device) - first[owner]
+    buf = xs.new_zeros(int(ends[-1]), xs.shape[1], dtype=dt).index_copy(0, pos, xs.to(dt))
+    offs = ends.to(torch.int32)
+    h = F.silu(mm(buf, wg.to(dt).transpose(1, 2), offs)) * mm(buf, wu.to(dt).transpose(1, 2), offs)
+    return mm(h, wd.to(dt).transpose(1, 2), offs)[pos]
+
+
+class AllToAll(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, out_splits, in_splits, group):
+        ctx.out_splits, ctx.in_splits, ctx.group = out_splits, in_splits, group
+        x = x.contiguous()
+        out = x.new_empty((sum(out_splits),) + tuple(x.shape[1:]))
+        dist.all_to_all_single(out, x, out_splits, in_splits, group=group)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        grad = grad.contiguous()
+        out = grad.new_empty((sum(ctx.in_splits),) + tuple(grad.shape[1:]))
+        dist.all_to_all_single(out, grad, ctx.in_splits, ctx.out_splits, group=ctx.group)
+        return out, None, None, None
+
+
 class MoE(nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.n_experts, self.top_k, self.norm_topk_prob = cfg.n_experts, cfg.top_k, cfg.norm_topk_prob
-        d, h = cfg.d_model, cfg.expert_hidden
-        self.gate = nn.Linear(d, cfg.n_experts, bias=False)
-        self.gate_proj = nn.Parameter(torch.empty(cfg.n_experts, h, d))
-        self.up_proj = nn.Parameter(torch.empty(cfg.n_experts, h, d))
-        self.down_proj = nn.Parameter(torch.empty(cfg.n_experts, d, h))
-        self.register_buffer("count_accum", torch.zeros(cfg.n_experts, dtype=torch.long), persistent=False)
+        e, d, h = cfg.n_experts, cfg.d_model, cfg.expert_hidden
+        self.n_experts, self.top_k, self.norm_topk = e, cfg.top_k, cfg.norm_topk_prob
+        self.gate = nn.Linear(d, e, bias=False)
+        self.gate_proj = nn.Parameter(torch.empty(e, h, d))
+        self.up_proj = nn.Parameter(torch.empty(e, h, d))
+        self.down_proj = nn.Parameter(torch.empty(e, d, h))
+        self.register_buffer("count_accum", torch.zeros(e), persistent=False)
+        self.impl = "loop"
+        self.ep_size, self.ep_rank, self.ep_group = 1, 0, None
 
     def route(self, x):
-        with full_precision(x.device.type):
+        with torch.autocast(x.device.type, enabled=False):
             logits = F.linear(x.float(), self.gate.weight.float())
-        probs = logits.softmax(dim=-1)
-        topk_w, topk_idx = probs.topk(self.top_k, dim=-1)
-        if self.norm_topk_prob:
-            topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
-        return logits, probs, topk_w, topk_idx
+            probs = logits.softmax(-1)
+            w, idx = probs.topk(self.top_k, dim=-1)
+            if self.norm_topk:
+                w = w / w.sum(-1, keepdim=True)
+        return w, idx, probs, logits
+
+    def experts(self, xs, counts):
+        args = (xs, counts, self.gate_proj, self.up_proj, self.down_proj)
+        if self.impl == "grouped":
+            return grouped_experts(*args)
+        if self.impl == "grouped_ref":
+            return grouped_experts(*args, mm=gmm_reference)
+        return loop_experts(*args)
+
+    def ep_experts(self, xs, counts):
+        ep, g = self.ep_size, self.ep_group
+        el = self.n_experts // ep
+        send = counts.view(ep, el).contiguous()
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=g)
+        in_splits, out_splits = send.sum(1).tolist(), recv.sum(1).tolist()
+        xr = AllToAll.apply(xs, out_splits, in_splits, g)
+        # received rows are ordered (source rank, local expert); regroup by local expert
+        owner = torch.arange(el, device=xs.device).repeat(ep)
+        eid = torch.repeat_interleave(owner, recv.flatten(), output_size=xr.shape[0])
+        order = eid.argsort(stable=True)
+        y = self.experts(xr[order], recv.sum(0))
+        y = y.new_empty(y.shape).index_copy(0, order, y)
+        return AllToAll.apply(y, in_splits, out_splits, g)
 
     def forward(self, x):
         shape = x.shape
         x = x.reshape(-1, shape[-1])
-        n_tokens = x.shape[0]
-        logits, probs, topk_w, topk_idx = self.route(x)
-        flat_e = topk_idx.reshape(-1)
-        flat_w = topk_w.reshape(-1)
-        flat_t = torch.arange(n_tokens, device=x.device).repeat_interleave(self.top_k)
-        order = torch.argsort(flat_e, stable=True)
-        token_ids = flat_t[order]
-        counts = torch.zeros(self.n_experts, dtype=torch.long, device=x.device)
-        counts.scatter_add_(0, flat_e, torch.ones_like(flat_e))
-        xs = x[token_ids]
-        outs, start = [], 0
-        for e, c in enumerate(counts.tolist()):
-            seg = xs[start:start + c]  # may be empty; keeps every expert in the graph
-            start += c
-            hidden = F.silu(F.linear(seg, self.gate_proj[e])) * F.linear(seg, self.up_proj[e])
-            outs.append(F.linear(hidden, self.down_proj[e]))
-        ys = torch.cat(outs, dim=0).float() * flat_w[order].unsqueeze(-1)
-        out = torch.zeros(n_tokens, shape[-1], device=x.device, dtype=torch.float32)
-        out.index_add_(0, token_ids, ys)
-        frac_tokens = counts.float() / (n_tokens * self.top_k)
-        aux = self.n_experts * (frac_tokens * probs.mean(dim=0)).sum()  # 1.0 when balanced
-        z = torch.logsumexp(logits, dim=-1).pow(2).mean()
-        if self.training:
-            self.count_accum += counts.detach()
-        return out.reshape(shape).to(x.dtype), aux, z
+        w, idx, probs, logits = self.route(x)
+        flat = idx.flatten()
+        counts = torch.bincount(flat, minlength=self.n_experts)
+        aux = self.n_experts * (counts.float() / flat.numel() * probs.mean(0)).sum()
+        z = torch.logsumexp(logits, -1).pow(2).mean()
+        order = flat.argsort(stable=True)
+        tok = order // self.top_k
+        xs = x[tok].to(compute_dtype(x))
+        ys = self.ep_experts(xs, counts) if self.ep_size > 1 else self.experts(xs, counts)
+        out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+        out.index_add_(0, tok, ys.float() * w.flatten()[order].unsqueeze(-1))
+        return out.to(x.dtype).view(shape), aux, z, counts
 
 
 class DecoderLayer(nn.Module):
     def __init__(self, cfg, layer_idx):
         super().__init__()
-        self.is_moe = layer_idx not in cfg.dense_layers
+        self.layer_idx = layer_idx
         self.input_layernorm = RMSNorm(cfg.d_model, cfg.rms_norm_eps)
         self.self_attn = Attention(cfg)
         self.post_attention_layernorm = RMSNorm(cfg.d_model, cfg.rms_norm_eps)
+        self.is_moe = layer_idx not in cfg.dense_layers
         self.mlp = MoE(cfg) if self.is_moe else DenseMLP(cfg.d_model, cfg.dense_ffn_hidden)
+        self.ac = False
 
-    def forward(self, x, cos, sin, cache=None):
+    def block(self, x, cos, sin, cache=None):
         x = x + self.self_attn(self.input_layernorm(x), cos, sin, cache)
         h = self.post_attention_layernorm(x)
         if self.is_moe:
-            m, aux, z = self.mlp(h)
-            return x + m, aux, z
-        return x + self.mlp(h), None, None
+            y, aux, z, counts = self.mlp(h)
+            return x + y, aux, z, counts
+        return x + self.mlp(h), None, None, None
+
+    def forward(self, x, cos, sin, cache=None):
+        if self.ac and self.training and cache is None and torch.is_grad_enabled():
+            return checkpoint(self.block, x, cos, sin, use_reentrant=False)
+        return self.block(x, cos, sin, cache)
 
 
-def _ce_chunk(h, w, t):
-    return F.cross_entropy(F.linear(h, w).float(), t, ignore_index=-100, reduction="sum")
+def _ce_chunk(h, w, y):
+    return F.cross_entropy(F.linear(h, w).float(), y, reduction="sum")
 
 
-def chunked_cross_entropy(h, w, targets, chunk=8192):
-    total = torch.zeros((), device=h.device, dtype=torch.float32)
-    for i in range(0, h.size(0), chunk):
-        hc, tc = h[i:i + chunk], targets[i:i + chunk]
-        if torch.is_grad_enabled() and hc.requires_grad:
-            total = total + checkpoint(_ce_chunk, hc, w, tc, use_reentrant=False)
-        else:
-            total = total + _ce_chunk(hc, w, tc)
-    return total / (targets != -100).sum().clamp(min=1)
+def chunked_cross_entropy(x, w, targets, chunk=8192):
+    h, y = x.reshape(-1, x.shape[-1]), targets.reshape(-1)
+    total = torch.zeros((), dtype=torch.float32, device=h.device)
+    for i in range(0, h.shape[0], chunk):
+        total = total + checkpoint(_ce_chunk, h[i:i + chunk], w, y[i:i + chunk], use_reentrant=False)
+    return total / y.numel()
 
 
-def sample_next(logits, temperature, top_p):
-    logits = logits.float()
+def sample_next(logits, temperature=0.8, top_p=0.95):
     if temperature <= 0:
         return logits.argmax(-1, keepdim=True)
-    probs = (logits / temperature).softmax(-1)
-    sp, si = probs.sort(descending=True)
-    sp[(sp.cumsum(-1) - sp) > top_p] = 0
+    probs = (logits.float() / temperature).softmax(-1)
+    sp, si = probs.sort(-1, descending=True)
+    sp = sp * ((sp.cumsum(-1) - sp) < top_p)
     return si.gather(-1, torch.multinomial(sp / sp.sum(-1, keepdim=True), 1))
 
 
@@ -198,70 +281,102 @@ class MoETransformer(nn.Module):
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.d_model)
         self.layers = nn.ModuleList([DecoderLayer(cfg, i) for i in range(cfg.n_layers)])
         self.norm = RMSNorm(cfg.d_model, cfg.rms_norm_eps)
-        self.rotary = RotaryEmbedding(cfg.head_dim, cfg.rope_theta, cfg.max_seq_len)
+        self.rotary = RotaryEmbedding(cfg.head_dim, cfg.rope_theta)
         if not cfg.tie_embeddings:
             self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.reset_parameters()
 
-    @torch.no_grad()
     def reset_parameters(self):
         std = self.cfg.init_std
-        out_std = std / math.sqrt(2 * self.cfg.n_layers)  # smaller init for residual outputs
-        for name, p in self.named_parameters():
-            if p.dim() == 1:
-                continue
-            nn.init.normal_(p, 0.0, out_std if name.endswith(("o_proj.weight", "down_proj.weight", "down_proj")) else std)
+        out_std = std / math.sqrt(2 * self.cfg.n_layers)
+        with torch.no_grad():
+            for name, p in self.named_parameters():
+                if p.dim() == 1:
+                    p.fill_(1.0)
+                elif name.endswith(("o_proj.weight", "down_proj.weight", "down_proj")):
+                    p.normal_(0.0, out_std)
+                else:
+                    p.normal_(0.0, std)
+        self.rotary.reset()
 
     def output_weight(self):
         return self.embed_tokens.weight if self.cfg.tie_embeddings else self.lm_head.weight
 
     def forward(self, idx, targets=None, all_logits=False, cache=None):
-        _, t = idx.shape
+        t = idx.shape[1]
         start = cache[0]["k"].shape[2] if cache is not None and "k" in cache[0] else 0
-        assert start + t <= self.cfg.max_seq_len, "sequence longer than max_seq_len"
         cos, sin = self.rotary(start, t)
         x = self.embed_tokens(idx)
-        aux_total = torch.zeros((), device=idx.device)
-        z_total = torch.zeros((), device=idx.device)
+        aux = z = None
         n_moe = 0
         for i, layer in enumerate(self.layers):
-            x, aux, z = layer(x, cos, sin, None if cache is None else cache[i])
-            if aux is not None:
-                aux_total, z_total, n_moe = aux_total + aux, z_total + z, n_moe + 1
+            x, a, zz, counts = layer(x, cos, sin, None if cache is None else cache[i])
+            if a is not None:
+                aux = a if aux is None else aux + a
+                z = zz if z is None else z + zz
+                n_moe += 1
+                if self.training:
+                    layer.mlp.count_accum += counts.float()
         x = self.norm(x)
         if targets is None:
-            h = x if all_logits else x[:, -1:, :]
-            return F.linear(h, self.output_weight()), None
-        aux_loss, z_loss = aux_total / max(n_moe, 1), z_total / max(n_moe, 1)
-        ce = chunked_cross_entropy(x.reshape(-1, x.size(-1)), self.output_weight(), targets.reshape(-1))
-        loss = ce + self.cfg.aux_loss_coef * aux_loss + self.cfg.router_z_loss_coef * z_loss
-        return loss, {"ce": ce.detach(), "aux": aux_loss.detach(), "z": z_loss.detach()}
+            return F.linear(x if all_logits else x[:, -1:], self.output_weight()), None
+        ce = chunked_cross_entropy(x, self.output_weight(), targets)
+        if n_moe:
+            aux, z = aux / n_moe, z / n_moe
+            loss = ce + self.cfg.aux_loss_coef * aux + self.cfg.router_z_loss_coef * z
+        else:
+            aux = z = torch.zeros_like(ce)
+            loss = ce
+        return loss, {"ce": ce.detach(), "aux": aux.detach(), "z": z.detach()}
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=0.8, top_p=0.95, eos_id=None, use_cache=True):
-        max_len = self.cfg.max_seq_len
+        was = self.training
+        self.eval()
         cache = [{} for _ in self.layers] if use_cache else None
-        logits, _ = self(idx[:, -max_len:], cache=cache)
-        for i in range(max_new_tokens):
-            nxt = sample_next(logits[:, -1, :], temperature, top_p)
-            idx = torch.cat([idx, nxt], dim=1)
-            if (eos_id is not None and bool((nxt == eos_id).all())) or i == max_new_tokens - 1:
+        out, inp = idx, idx
+        for _ in range(max_new_tokens):
+            logits, _ = self(inp if use_cache else out, cache=cache)
+            nxt = sample_next(logits[:, -1], temperature, top_p)
+            out = torch.cat([out, nxt], dim=1)
+            inp = nxt
+            if eos_id is not None and bool((nxt == eos_id).all()):
                 break
-            if use_cache:
-                if cache[0]["k"].shape[2] >= max_len:
-                    break
-                logits, _ = self(nxt, cache=cache)
-            else:
-                logits, _ = self(idx[:, -max_len:])
-        return idx
+        self.train(was)
+        return out
+
+
+def moe_layers(model):
+    return [l.mlp for l in model.layers if l.is_moe]
 
 
 def count_parameters(model):
     total = sum(p.numel() for p in model.parameters())
-    inactive = 0
-    for layer in model.layers:
-        if layer.is_moe:
-            m = layer.mlp
-            per_expert = m.gate_proj[0].numel() + m.up_proj[0].numel() + m.down_proj[0].numel()
-            inactive += (m.n_experts - m.top_k) * per_expert
-    return total, total - inactive
+    experts = sum(p.numel() for m in moe_layers(model) for p in (m.gate_proj, m.up_proj, m.down_proj))
+    return total, total - experts + experts * model.cfg.top_k // model.cfg.n_experts
+
+
+def grouped_supported(device, dtype):
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    try:
+        a = torch.randn(32, 16, device=device, dtype=dtype, requires_grad=True)
+        w = torch.randn(2, 8, 16, device=device, dtype=dtype, requires_grad=True)
+        gmm(a, w.transpose(1, 2), torch.tensor([16, 32], device=device, dtype=torch.int32)).sum().backward()
+        return True
+    except Exception:
+        return False
+
+
+def set_expert_impl(model, impl="auto", device=None, dtype=torch.bfloat16):
+    if impl == "auto":
+        impl = "grouped" if device is not None and grouped_supported(device, dtype) else "loop"
+    for m in moe_layers(model):
+        m.impl = impl
+    return impl
+
+
+def set_activation_checkpointing(model, mode="none", every=2):
+    for i, layer in enumerate(model.layers):
+        layer.ac = mode == "full" or (mode == "selective" and i % every == 0)

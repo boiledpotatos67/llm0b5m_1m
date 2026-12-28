@@ -1,141 +1,132 @@
-"""Pretraining loop: the same code for every preset.
-
-  One GPU / Mac / CPU:  python -m llm4b.train --preset micro_0p1b --data_dir data --out_dir runs/micro
-  Two GPUs (Kaggle):    torchrun --nproc_per_node=2 -m llm4b.train --preset micro_0p1b ...
-
-Re-running the same command resumes from out_dir/latest.pt. Create the file out_dir/STOP to save and exit.
-"""
 import argparse
+import dataclasses
 import math
 import os
-import shutil
 import time
 from contextlib import nullcontext
-from dataclasses import asdict
 
-import numpy as np
 import torch
 import torch.distributed as dist
-from torch.nn.parallel import DistributedDataParallel as DDP
 
+from . import ckpt
+from . import parallel as par
 from .config import get_config
-from .data import TokenShards, batch_rng
-from .model import MoETransformer, count_parameters
+from .data import OnePass, TokenShards, batch_rng
+from .model import MoETransformer, count_parameters, moe_layers, set_activation_checkpointing, set_expert_impl
 
 
-def amp_dtype_for_cuda():
-    major, _ = torch.cuda.get_device_capability()
-    return torch.bfloat16 if major >= 8 else torch.float16      # T4 (sm75) has no bf16
-
-
-def lr_at(step, max_steps, peak, warmup, decay_fraction):
-    """Warmup-stable-decay: linear warmup, flat, then linear decay to 0 over the last fraction."""
+def lr_at(step, total, peak, warmup, decay_fraction):
     if step < warmup:
         return peak * (step + 1) / warmup
-    decay_start = int(max_steps * (1.0 - decay_fraction))
-    if step < decay_start:
+    start = int(total * (1 - decay_fraction))
+    if step < start:
         return peak
-    return peak * max(0.0, (max_steps - step) / max(1, max_steps - decay_start))
+    return peak * max(0.0, 1 - (step - start) / max(1, total - start))
 
 
-def build_optimizer(model, lr, weight_decay, device_type):
-    decay, no_decay = [], []
-    for name, p in model.named_parameters():
-        if p.requires_grad:
-            (no_decay if p.dim() < 2 or "embed_tokens" in name else decay).append(p)
-    groups = [{"params": decay, "weight_decay": weight_decay},
-              {"params": no_decay, "weight_decay": 0.0}]
-    extra = {"fused": True} if device_type == "cuda" else {}
-    return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, **extra)
+def build_optimizer(model, lr, weight_decay, fused=False, separate=()):
+    sep = set(map(id, separate))
+    decay, plain, other = [], [], []
+    for n, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if id(p) in sep:
+            other.append(p)
+        elif p.dim() < 2 or "embed_tokens" in n:
+            plain.append(p)
+        else:
+            decay.append(p)
+    groups = [{"params": g, "weight_decay": wd} for g, wd in ((decay, weight_decay), (plain, 0.0), (other, weight_decay)) if g]
+    return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95), eps=1e-8, fused=fused)
 
 
-def train_step(model, opt, batches, autocast_ctx, scaler, grad_clip, lr, ddp=False):
-    """One optimizer step over a list of (x, y) micro-batches."""
+def train_step(model, opt, batches, amp, scaler, grad_clip, lr, d=None, ddp=False):
+    d = d or par.Dist()
     for g in opt.param_groups:
         g["lr"] = lr
-    opt.zero_grad(set_to_none=True)
-    n = len(batches)
-    logs = {"loss": 0.0, "ce": 0.0, "aux": 0.0, "z": 0.0}
+    n, tot = len(batches), None
     for i, (x, y) in enumerate(batches):
-        sync = nullcontext() if (not ddp or i == n - 1) else model.no_sync()
-        with sync:
-            with autocast_ctx:
+        with model.no_sync() if ddp and i < n - 1 else nullcontext():
+            with amp:
                 loss, parts = model(x, y)
-            loss = loss / n
-            (scaler.scale(loss) if scaler is not None else loss).backward()
-        logs["loss"] += loss.item()
-        for k in ("ce", "aux", "z"):
-            logs[k] += parts[k].item() / n
-    if scaler is not None:
+            scaled = loss / n
+            (scaler.scale(scaled) if scaler else scaled).backward()
+        cur = torch.stack([loss.detach(), parts["ce"], parts["aux"], parts["z"]])
+        tot = cur if tot is None else tot + cur
+    if scaler:
         scaler.unscale_(opt)
-    logs["grad_norm"] = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip).item()
-    if scaler is not None:
+    raw = getattr(model, "module", model)
+    raw = getattr(raw, "_orig_mod", raw)
+    par.finish_expert_grads(raw, d)
+    gnorm = par.clip_grads(raw, grad_clip, d)
+    if scaler:
         scaler.step(opt)
         scaler.update()
     else:
         opt.step()
-    return logs
+    opt.zero_grad(set_to_none=True)
+    return tot / n, gnorm
 
 
-def expert_stats(model, ddp):
-    """Routing health for gate G1: worst max/mean load, worst min/mean load, experts with 0 tokens."""
-    worst_max, worst_min, dead = 0.0, float("inf"), 0
-    for layer in model.layers:
-        if not layer.is_moe:
-            continue
-        c = layer.mlp.count_accum.float()
-        if ddp:
-            dist.all_reduce(c)
-        mean = c.mean().clamp(min=1.0)
-        worst_max = max(worst_max, (c.max() / mean).item())
-        worst_min = min(worst_min, (c.min() / mean).item())
-        dead += int((c == 0).sum().item())
-        layer.mlp.count_accum.zero_()
-    return worst_max, worst_min, dead
+def pick_precision(name, dev):
+    if name != "auto":
+        return name
+    if dev.type == "cuda":
+        return "bf16" if torch.cuda.get_device_capability(dev)[0] >= 8 else "fp16"
+    return "fp32"
+
+
+def expert_stats(model, d):
+    layers = moe_layers(model)
+    if not layers:
+        return 0.0, 0.0, 0, True
+    counts = torch.stack([m.count_accum for m in layers])
+    if d.world > 1:
+        dist.all_reduce(counts)
+    for m in layers:
+        m.count_accum.zero_()
+    mean = counts.mean(1).clamp(min=1e-9)
+    mx = (counts.max(1).values / mean).max().item()
+    mn = (counts.min(1).values / mean).min().item()
+    dead = int((counts == 0).sum().item())
+    return mx, mn, dead, mx <= 2.0 and mn >= 0.25
 
 
 @torch.no_grad()
-def evaluate(model, data, args, device, autocast_ctx):
+def evaluate(model, val, n_batches, batch_size, seq_len, d, amp, seed):
     model.eval()
-    losses = []
-    for i in range(args.eval_batches):
-        x, y = data.sample(batch_rng(args.seed + 1, 0, i, 0), args.micro_batch, args.seq_len)
-        with autocast_ctx:
-            _, parts = model(x.to(device), y.to(device))
-        losses.append(parts["ce"].item())
+    tot = torch.zeros((), device=d.device)
+    for i in range(n_batches):
+        x, y = val.sample(batch_rng(seed + 7919, 0, i, d.rank), batch_size, seq_len)
+        with amp:
+            _, parts = model(x.to(d.device), y.to(d.device))
+        tot += parts["ce"]
+    if d.world > 1:
+        dist.all_reduce(tot)
+        tot /= d.world
     model.train()
-    return float(np.mean(losses))
+    return (tot / n_batches).item()
 
 
-def save_checkpoint(args, step, model, opt, scaler):
-    state = {"step": step, "model": model.state_dict(), "optimizer": opt.state_dict(),
-             "scaler": scaler.state_dict() if scaler is not None else None,
-             "config": asdict(model.cfg), "args": vars(args)}
-    latest = os.path.join(args.out_dir, "latest.pt")
-    torch.save(state, latest + ".tmp")
-    os.replace(latest + ".tmp", latest)            # atomic: a crash never leaves a half-written file
-    shutil.copyfile(latest, os.path.join(args.out_dir, f"step_{step:07d}.pt"))
-    numbered = sorted(f for f in os.listdir(args.out_dir) if f.startswith("step_") and f.endswith(".pt"))
-    for f in numbered[:-args.keep_checkpoints]:
-        os.remove(os.path.join(args.out_dir, f))
+def should_stop(out_dir, max_hours, t_start, d):
+    stop = os.path.exists(os.path.join(out_dir, "STOP")) or (max_hours > 0 and time.time() - t_start > max_hours * 3600)
+    if d.world > 1:
+        f = torch.tensor([float(stop)], device=d.device)
+        dist.all_reduce(f, op=dist.ReduceOp.MAX)
+        stop = bool(f.item())
+    return stop
 
 
-def should_stop(args, t_start, device, ddp):
-    flag = os.path.exists(os.path.join(args.out_dir, "STOP"))
-    if args.max_hours > 0 and (time.time() - t_start) / 3600 > args.max_hours:
-        flag = True
-    if ddp:
-        t = torch.tensor([1.0 if flag else 0.0], device=device)
-        dist.all_reduce(t)
-        flag = t.item() > 0
-    return flag
+def same_config(saved, cfg):
+    if saved != dataclasses.asdict(cfg):
+        raise SystemExit("the checkpoint in --out_dir was made with a different model config; use a new --out_dir")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--preset", default="micro_0p1b")
-    ap.add_argument("--data_dir", default="data")
-    ap.add_argument("--out_dir", default="runs/micro")
+    ap.add_argument("--data_dir", required=True)
+    ap.add_argument("--out_dir", required=True)
     ap.add_argument("--seq_len", type=int, default=1024)
     ap.add_argument("--micro_batch", type=int, default=8)
     ap.add_argument("--global_batch_tokens", type=int, default=262144)
@@ -150,112 +141,135 @@ def main():
     ap.add_argument("--eval_batches", type=int, default=20)
     ap.add_argument("--save_every", type=int, default=250)
     ap.add_argument("--keep_checkpoints", type=int, default=3)
-    ap.add_argument("--max_hours", type=float, default=0.0, help="save and exit after N hours (0 = off)")
+    ap.add_argument("--max_hours", type=float, default=0)
     ap.add_argument("--seed", type=int, default=1234)
-    ap.add_argument("--device", default="auto", help="auto | cuda | mps | cpu")
+    ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu", "mps"])
+    ap.add_argument("--precision", default="auto", choices=["auto", "bf16", "fp16", "fp32"])
+    ap.add_argument("--parallel", default="ddp", choices=["ddp", "fsdp"])
+    ap.add_argument("--ep", type=int, default=1)
+    ap.add_argument("--expert_impl", default="auto", choices=["auto", "loop", "grouped"])
+    ap.add_argument("--ac", default="none", choices=["none", "selective", "full"])
+    ap.add_argument("--ac_every", type=int, default=2)
+    ap.add_argument("--fsdp_bf16_params", action="store_true")
+    ap.add_argument("--sampler", default="onepass", choices=["onepass", "random"])
     ap.add_argument("--compile", action="store_true")
     args = ap.parse_args()
 
-    ddp = int(os.environ.get("WORLD_SIZE", "1")) > 1
-    if ddp:
-        dist.init_process_group(backend="nccl")
-        rank, world = dist.get_rank(), dist.get_world_size()
-        local_rank = int(os.environ["LOCAL_RANK"])
-        torch.cuda.set_device(local_rank)
-        device, device_type = f"cuda:{local_rank}", "cuda"
-    else:
-        rank, world = 0, 1
-        if args.device == "auto":
-            device_type = "cuda" if torch.cuda.is_available() else (
-                "mps" if torch.backends.mps.is_available() else "cpu")
-        else:
-            device_type = args.device
-        device = device_type
-    master = rank == 0
-    amp_dtype = amp_dtype_for_cuda() if device_type == "cuda" else torch.float32
-    autocast_ctx = torch.autocast(device_type="cuda", dtype=amp_dtype) if device_type == "cuda" else nullcontext()
-    scaler = torch.amp.GradScaler("cuda") if amp_dtype == torch.float16 else None
-    if device_type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+    d = par.setup(args.parallel, args.ep, args.device)
+    dev = d.device
+    precision = pick_precision(args.precision, dev)
+    if d.mode == "fsdp" and precision == "fp16":
+        raise SystemExit("fsdp mode has no fp16 loss scaling; use --precision bf16 (A100/L4/H100) or fp32 (T4)")
+    amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(precision)
+    amp = torch.autocast(dev.type, dtype=amp_dtype) if amp_dtype else nullcontext()
+    scaler = torch.amp.GradScaler("cuda") if precision == "fp16" else None
 
-    torch.manual_seed(args.seed)
     cfg = get_config(args.preset)
-    if args.seq_len > cfg.max_seq_len:
-        raise SystemExit(f"--seq_len must be <= {cfg.max_seq_len}")
-    model = MoETransformer(cfg).to(device)
+    torch.manual_seed(args.seed)
+    model = MoETransformer(cfg)
     total, active = count_parameters(model)
-    opt = build_optimizer(model, args.lr, args.weight_decay, device_type)
+    set_activation_checkpointing(model, args.ac, args.ac_every)
+    if d.ep > 1:
+        par.shard_experts(model, d)
+    model.to(dev)
+    impl = set_expert_impl(model, args.expert_impl, dev, amp_dtype or torch.float32)
+    raw = model
+    if d.mode == "fsdp":
+        par.apply_fsdp(model, d, args.fsdp_bf16_params)
+    opt = build_optimizer(raw, args.lr, args.weight_decay, fused=dev.type == "cuda",
+                          separate=par.expert_params(raw) if d.ep > 1 else ())
 
     os.makedirs(args.out_dir, exist_ok=True)
-    start_step = 0
-    latest = os.path.join(args.out_dir, "latest.pt")
-    if os.path.exists(latest):
-        ck = torch.load(latest, map_location=device, weights_only=False)
-        if ck["config"] != asdict(cfg):
-            raise SystemExit("latest.pt was made with a different model config; use a new --out_dir")
-        model.load_state_dict(ck["model"])
-        opt.load_state_dict(ck["optimizer"])
-        if scaler is not None and ck.get("scaler"):
-            scaler.load_state_dict(ck["scaler"])
-        start_step = ck["step"] + 1
-        if master:
-            print(f"resumed from step {ck['step']}")
+    start = 0
+    if d.mode == "fsdp":
+        ptr = os.path.join(args.out_dir, "latest_dcp")
+        if os.path.exists(ptr):
+            extra = ckpt.load_dcp(ckpt.resolve(args.out_dir), raw, opt, d)
+            same_config(extra["config"], cfg)
+            start = extra["step"] + 1
+    else:
+        latest = os.path.join(args.out_dir, "latest.pt")
+        if os.path.exists(latest):
+            ck = ckpt.load_pt(latest, raw, opt, scaler)
+            same_config(ck["config"], cfg)
+            start = ck["step"] + 1
 
-    train_model = torch.compile(model) if args.compile else model
+    ddp = d.mode == "ddp" and d.world > 1
     if ddp:
-        train_model = DDP(train_model, device_ids=[local_rank], broadcast_buffers=False)
+        from torch.nn.parallel import DistributedDataParallel
+        model = DistributedDataParallel(model, device_ids=[d.local] if dev.type == "cuda" else None, broadcast_buffers=False)
+    if args.compile and d.mode != "fsdp":
+        model = torch.compile(model)
 
-    train_data = TokenShards(args.data_dir, "train")
-    val_data = TokenShards(args.data_dir, "val")
-    per_micro = args.micro_batch * args.seq_len
-    if args.global_batch_tokens % (per_micro * world):
-        raise SystemExit("--global_batch_tokens must be divisible by micro_batch * seq_len * num_gpus")
-    grad_accum = args.global_batch_tokens // (per_micro * world)
-    max_steps = math.ceil(args.train_tokens / args.global_batch_tokens)
-    if master:
-        print(f"preset={cfg.name} total={total / 1e6:.1f}M active={active / 1e6:.1f}M device={device_type} "
-              f"amp={str(amp_dtype).replace('torch.', '')} gpus={world} grad_accum={grad_accum} "
-              f"steps={max_steps} tokens_on_disk={train_data.total / 1e9:.2f}B", flush=True)
+    train_data, val_data = TokenShards(args.data_dir, "train"), TokenShards(args.data_dir, "val")
+    per_micro = args.micro_batch * args.seq_len * d.world
+    if args.global_batch_tokens % per_micro:
+        raise SystemExit(f"--global_batch_tokens must be a multiple of micro_batch*seq_len*gpus = {per_micro}")
+    accum = args.global_batch_tokens // per_micro
+    steps = max(1, int(args.train_tokens // args.global_batch_tokens))
+    sampler = OnePass(train_data, args.seq_len, args.seed) if args.sampler == "onepass" else None
+
+    if d.main:
+        print(f"preset={cfg.name} total={total / 1e6:.1f}M active={active / 1e6:.1f}M device={dev.type} amp={precision} "
+              f"gpus={d.world} parallel={d.mode} ep={d.ep} experts={impl} ac={args.ac} grad_accum={accum} steps={steps}", flush=True)
+        if sampler:
+            print(f"sampler=onepass windows={sampler.n:,} epochs={steps * args.global_batch_tokens / (sampler.n * args.seq_len):.2f}", flush=True)
+        if start:
+            print(f"resumed from step {start - 1}", flush=True)
+
+    def save(step):
+        if d.mode == "fsdp":
+            ckpt.save_dcp(args.out_dir, step, raw, opt, cfg, vars(args), d, args.keep_checkpoints)
+        elif d.main:
+            ckpt.save_pt(args.out_dir, step, raw, opt, scaler, cfg, vars(args), args.keep_checkpoints)
 
     t_start = t_log = time.time()
-    tokens_since_log = 0
-    for step in range(start_step, max_steps):
-        lr = lr_at(step, max_steps, args.lr, args.warmup_steps, args.decay_fraction)
+    seen = 0
+    model.train()
+    for step in range(start, steps):
         batches = []
-        for m in range(grad_accum):
-            x, y = train_data.sample(batch_rng(args.seed, step, m, rank), args.micro_batch, args.seq_len)
-            batches.append((x.to(device, non_blocking=True), y.to(device, non_blocking=True)))
-        logs = train_step(train_model, opt, batches, autocast_ctx, scaler, args.grad_clip, lr, ddp)
-        tokens_since_log += args.global_batch_tokens
-        if not math.isfinite(logs["loss"]):
-            raise SystemExit(f"non-finite loss at step {step}; latest.pt still holds the last good state")
-        last = step == max_steps - 1
-        if step % args.log_every == 0 or last:
-            mx, mn, dead = expert_stats(model, ddp)
-            if master:
-                tps = tokens_since_log / max(time.time() - t_log, 1e-9)
-                tflops = 6 * active * tps / world / 1e12
-                g1 = "ok" if (mx <= 2.0 and mn >= 0.25) else "WATCH"
-                print(f"step {step:6d}/{max_steps} loss {logs['loss']:.4f} ce {logs['ce']:.4f} "
-                      f"aux {logs['aux']:.3f} z {logs['z']:.2f} gnorm {logs['grad_norm']:.2f} lr {lr:.2e} "
-                      f"| experts max/mean {mx:.2f} min/mean {mn:.2f} dead {dead} [{g1}] "
-                      f"| {tps:,.0f} tok/s ~{tflops:.1f} TFLOP/s/GPU", flush=True)
-            t_log, tokens_since_log = time.time(), 0
-        if master and ((step > 0 and step % args.eval_every == 0) or last):
-            print(f"step {step:6d} val_ce {evaluate(model, val_data, args, device, autocast_ctx):.4f}", flush=True)
-        stop = should_stop(args, t_start, device, ddp)
-        if (step > 0 and step % args.save_every == 0) or last or stop:
-            if master:
-                save_checkpoint(args, step, model, opt, scaler)
-                print(f"saved checkpoint at step {step}", flush=True)
-            if ddp:
-                dist.barrier()
-        if stop:
-            if master:
-                print("stop requested; exiting cleanly")
+        for m in range(accum):
+            if sampler:
+                x, y = sampler.batch(((step * accum + m) * d.world + d.rank) * args.micro_batch, args.micro_batch)
+            else:
+                x, y = train_data.sample(batch_rng(args.seed, step, m, d.rank), args.micro_batch, args.seq_len)
+            batches.append((x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)))
+        lr = lr_at(step, steps, args.lr, args.warmup_steps, args.decay_fraction)
+        stats, gnorm = train_step(model, opt, batches, amp, scaler, args.grad_clip, lr, d, ddp)
+        seen += args.global_batch_tokens
+        gn = gnorm.item()
+        if scaler is None and not math.isfinite(gn):
+            if d.main:
+                print(f"step {step}: non-finite gradient norm, stopping (resume from the last checkpoint with a lower --lr)", flush=True)
             break
-    if ddp:
+        last = step == steps - 1
+        if step % args.log_every == 0 or last:
+            if d.world > 1:
+                dist.all_reduce(stats)
+                stats = stats / d.world
+            loss, ce, aux, z = stats.tolist()
+            mx, mn, dead, ok = expert_stats(raw, d)
+            rate = seen / max(time.time() - t_log, 1e-9)
+            mem = f" | mem {torch.cuda.max_memory_allocated(dev) / 1e9:.1f}GB" if dev.type == "cuda" else ""
+            if d.main:
+                print(f"step {step}/{steps} | loss {loss:.4f} ce {ce:.4f} aux {aux:.3f} z {z:.3f} | lr {lr:.2e} | gnorm {gn:.2f} "
+                      f"| max/mean {mx:.2f} min/mean {mn:.2f} dead {dead} [{'ok' if ok else 'WATCH'}] | {rate:,.0f} tok/s{mem}", flush=True)
+            t_log, seen = time.time(), 0
+        if (step + 1) % args.eval_every == 0 or last:
+            val = evaluate(model, val_data, args.eval_batches, args.micro_batch, args.seq_len, d, amp, args.seed)
+            if d.main:
+                print(f"step {step} | val ce {val:.4f}", flush=True)
+            t_log = time.time()
+        stop = should_stop(args.out_dir, args.max_hours, t_start, d)
+        if (step + 1) % args.save_every == 0 or last or stop:
+            save(step)
+            t_log = time.time()
+        if stop:
+            if d.main:
+                print(f"stopping at step {step} (STOP file or --max_hours)", flush=True)
+            break
+    if d.world > 1:
+        dist.barrier()
         dist.destroy_process_group()
 
 

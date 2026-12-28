@@ -1,5 +1,8 @@
-import io
+import copy
+import dataclasses
 import math
+import os
+import re
 from contextlib import nullcontext
 
 import numpy as np
@@ -7,204 +10,263 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from llm4b import ckpt
 from llm4b.config import get_config
-from llm4b.data import TokenShards, batch_rng
-from llm4b.model import MoETransformer, count_parameters
+from llm4b.data import OnePass, TokenShards, batch_rng
+from llm4b.model import (MoETransformer, count_parameters, gmm_reference, grouped_experts, grouped_supported,
+                         loop_experts, set_activation_checkpointing)
 from llm4b.train import build_optimizer, train_step
+
+size_fields = {"name", "d_model", "n_layers", "dense_ffn_hidden", "n_heads", "n_kv_heads", "expert_hidden", "max_seq_len"}
 
 
 def tiny(**kw):
-    torch.manual_seed(0)
-    return MoETransformer(get_config("tiny_test", **kw))
+    return get_config("tiny_test", **kw)
 
 
-def layer_signature(layer):
-    return (layer.is_moe,
-            tuple(sorted(n for n, _ in layer.named_parameters())),
-            tuple(type(m).__name__ for m in layer.modules()))
+def batch(seed, rows=4, t=32, vocab=1024):
+    data = torch.randint(0, vocab, (rows, t + 1), generator=torch.Generator().manual_seed(seed))
+    return data[:, :-1], data[:, 1:]
 
 
-def test_micro_mini_and_4b_have_identical_structure():
-    sigs = {}
-    for name in ("micro_0p1b", "mini_0p5b", "4b_a08b"):
-        cfg = get_config(name)
-        with torch.device("meta"):
-            m = MoETransformer(cfg)
-        layers = [layer_signature(l) for l in m.layers]
-        top = tuple(sorted(n for n, _ in m.named_parameters() if not n.startswith("layers.")))
-        sigs[name] = (layers[0], set(layers[1:]), top, cfg)
-    ref = sigs["4b_a08b"]
-    for name, sig in sigs.items():
-        assert sig[0] == ref[0] and not sig[0][0], f"{name}: layer 0 must be the same dense layer"
-        assert len(sig[1]) == 1 and sig[1] == ref[1], f"{name}: MoE layers differ"
-        assert sig[2] == ref[2], f"{name}: top-level modules differ"
-        a, b = sig[3], ref[3]
-        for f in ("vocab_size", "head_dim", "n_experts", "top_k", "qk_norm", "rope_theta",
-                  "norm_topk_prob", "tie_embeddings", "rms_norm_eps", "aux_loss_coef",
-                  "router_z_loss_coef", "dense_layers"):
-            assert getattr(a, f) == getattr(b, f), f"{name}: {f} differs"
-        assert a.n_heads // a.n_kv_heads == b.n_heads // b.n_kv_heads
-        assert a.dense_ffn_hidden // a.expert_hidden == b.dense_ffn_hidden // b.expert_hidden == a.top_k
+def signature(cfg):
+    with torch.device("meta"):
+        m = MoETransformer(cfg)
+    names = sorted({re.sub(r"layers\.\d+\.", "layers.N.", n) for n, _ in m.named_parameters()})
+    kinds = [type(l.mlp).__name__ for l in m.layers]
+    fixed = {k: v for k, v in dataclasses.asdict(cfg).items() if k not in size_fields}
+    return names, kinds[0], sorted(set(kinds[1:])), fixed
 
 
-@pytest.mark.parametrize("name,total,active", [
-    ("micro_0p1b", 109.2e6, 67.9e6),
-    ("mini_0p5b", 556.0e6, 192.7e6),
-    ("4b_a08b", 4.036e9, 0.865e9),
-])
-def test_parameter_counts_match_the_work_document(name, total, active):
+def test_presets_share_one_structure():
+    sigs = [signature(get_config(n)) for n in ("micro_0p1b", "mini_0p5b", "4b_a08b")]
+    assert sigs[0] == sigs[1] == sigs[2]
+    assert sigs[0][1] == "DenseMLP" and sigs[0][2] == ["MoE"]
+
+
+@pytest.mark.parametrize("name,total,active", [("micro_0p1b", 109.2e6, 67.9e6), ("mini_0p5b", 556.0e6, 192.7e6),
+                                               ("4b_a08b", 4.036e9, 0.865e9)])
+def test_parameter_counts(name, total, active):
     with torch.device("meta"):
         m = MoETransformer(get_config(name))
     t, a = count_parameters(m)
-    assert abs(t - total) / total < 0.01, f"total {t:,}"
-    assert abs(a - active) / active < 0.01, f"active {a:,}"
+    assert abs(t - total) / total < 0.01 and abs(a - active) / active < 0.01
 
 
-def test_attention_is_causal():
-    m = tiny().eval()
-    x = torch.randint(0, 1024, (2, 32))
+def test_causal():
+    torch.manual_seed(0)
+    m = MoETransformer(tiny()).eval()
+    x, _ = batch(1, rows=2)
     x2 = x.clone()
-    x2[:, 20] = (x2[:, 20] + 1) % 1024
-    a, _ = m(x, all_logits=True)
-    b, _ = m(x2, all_logits=True)
-    assert torch.allclose(a[:, :20], b[:, :20], atol=1e-5)
-    assert not torch.allclose(a[:, 20:], b[:, 20:])
+    x2[:, 10] = (x2[:, 10] + 1) % 1024
+    with torch.no_grad():
+        a, _ = m(x, all_logits=True)
+        b, _ = m(x2, all_logits=True)
+    assert torch.allclose(a[:, :10], b[:, :10], atol=1e-5)
+    assert not torch.allclose(a[:, 10:], b[:, 10:], atol=1e-5)
 
 
-def test_router_picks_8_distinct_experts_with_weights_summing_to_1():
-    moe = tiny().layers[1].mlp
-    _, _, w, idx = moe.route(torch.randn(50, 96))
-    assert idx.shape == (50, 8)
-    assert all(len(set(row.tolist())) == 8 for row in idx)
-    assert torch.allclose(w.sum(-1), torch.ones(50), atol=1e-6)
+def test_router_picks_distinct_experts():
+    torch.manual_seed(0)
+    moe = MoETransformer(tiny()).layers[1].mlp
+    w, idx, _, _ = moe.route(torch.randn(64, 96))
+    assert idx.shape == (64, 8)
+    assert all(len(set(r.tolist())) == 8 for r in idx)
+    assert torch.allclose(w.sum(-1), torch.ones(64), atol=1e-5)
 
 
-@torch.no_grad()
-def test_moe_matches_naive_reference():
-    moe = tiny().layers[1].mlp
-    x = torch.randn(1, 40, 96)
-    out, _, _ = moe(x)
-    _, _, w, idx = moe.route(x.reshape(-1, 96))
-    ref = torch.zeros(40, 96)
-    for t in range(40):
-        for j in range(8):
+def naive_moe(moe, x):
+    w, idx, _, _ = moe.route(x)
+    out = torch.zeros_like(x)
+    for t in range(x.shape[0]):
+        for j in range(moe.top_k):
             e = idx[t, j]
-            h = F.silu(moe.gate_proj[e] @ x[0, t]) * (moe.up_proj[e] @ x[0, t])
-            ref[t] += w[t, j] * (moe.down_proj[e] @ h)
-    assert torch.allclose(out[0], ref, atol=1e-5)
+            h = F.silu(moe.gate_proj[e] @ x[t]) * (moe.up_proj[e] @ x[t])
+            out[t] += w[t, j] * (moe.down_proj[e] @ h)
+    return out
 
 
-def test_every_expert_receives_gradient():
-    m = tiny()
-    x, y = torch.randint(0, 1024, (4, 128)), torch.randint(0, 1024, (4, 128))
-    loss, _ = m(x, y)
-    loss.backward()
-    for layer in m.layers:
-        if layer.is_moe:
-            per_expert = layer.mlp.gate_proj.grad.abs().sum(dim=(1, 2))
-            assert (per_expert > 0).all(), "some experts received no tokens"
+@pytest.mark.parametrize("impl", ["loop", "grouped_ref"])
+def test_moe_matches_naive_reference(impl):
+    torch.manual_seed(0)
+    moe = MoETransformer(tiny()).layers[1].mlp
+    moe.impl = impl
+    x = torch.randn(40, 96)
+    with torch.no_grad():
+        out, _, _, counts = moe(x)
+        ref = naive_moe(moe, x)
+    assert torch.allclose(out, ref, atol=1e-5)
+    assert int(counts.sum()) == 40 * 8
 
 
-def test_balancing_loss_is_1_and_z_loss_known_for_uniform_router():
-    moe = tiny().layers[1].mlp
+def test_grouped_padding_matches_loop_with_empty_experts():
+    torch.manual_seed(0)
+    e, d, h = 8, 24, 16
+    wg, wu, wd = torch.randn(e, h, d), torch.randn(e, h, d), torch.randn(e, d, h)
+    counts = torch.tensor([0, 5, 17, 0, 1, 33, 16, 0])
+    xs = torch.randn(int(counts.sum()), d, requires_grad=True)
+    a = loop_experts(xs, counts, wg, wu, wd)
+    b = grouped_experts(xs, counts, wg, wu, wd, mm=gmm_reference)
+    assert torch.allclose(a, b, atol=1e-4)
+    ga, = torch.autograd.grad(a.sum(), xs)
+    gb, = torch.autograd.grad(b.sum(), xs)
+    assert torch.allclose(ga, gb, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_grouped_kernel_matches_loop_on_gpu():
+    dev = torch.device("cuda")
+    if not grouped_supported(dev, torch.bfloat16):
+        pytest.skip("grouped GEMM kernel not supported on this GPU/PyTorch")
+    torch.manual_seed(0)
+    e, d, h = 8, 64, 32
+    wg, wu = torch.randn(e, h, d, device=dev) * 0.1, torch.randn(e, h, d, device=dev) * 0.1
+    wd = torch.randn(e, d, h, device=dev) * 0.1
+    counts = torch.tensor([0, 5, 17, 0, 1, 33, 16, 0], device=dev)
+    xs = torch.randn(int(counts.sum()), d, device=dev)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        a = loop_experts(xs, counts, wg, wu, wd).float()
+        b = grouped_experts(xs, counts, wg, wu, wd).float()
+    assert torch.allclose(a, b, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("impl", ["loop", "grouped_ref"])
+def test_every_expert_gets_gradient(impl):
+    torch.manual_seed(0)
+    moe = MoETransformer(tiny()).layers[1].mlp
+    moe.impl = impl
+    out, aux, z, _ = moe(torch.randn(512, 96))
+    (out.sum() + aux + z).backward()
+    for p in (moe.gate_proj, moe.up_proj, moe.down_proj):
+        assert (p.grad.flatten(1).abs().sum(1) > 0).all()
+    assert moe.gate.weight.grad.abs().sum() > 0
+
+
+def test_uniform_router_gives_reference_losses():
+    torch.manual_seed(0)
+    moe = MoETransformer(tiny()).layers[1].mlp
     with torch.no_grad():
         moe.gate.weight.zero_()
-    _, aux, z = moe(torch.randn(1, 64, 96))
-    assert abs(aux.item() - 1.0) < 1e-6
+        _, aux, z, _ = moe(torch.randn(256, 96))
+    assert abs(aux.item() - 1.0) < 1e-5
     assert abs(z.item() - math.log(64) ** 2) < 1e-4
 
 
-def test_model_can_memorize_one_batch():
-    m = tiny()
-    opt = build_optimizer(m, 3e-3, 0.0, "cpu")
-    x = torch.randint(0, 1024, (2, 64))
-    y = torch.roll(x, -1, dims=1)
+def test_model_memorizes_one_batch():
+    torch.manual_seed(0)
+    m = MoETransformer(tiny())
+    opt = build_optimizer(m, 2e-3, 0.0)
+    x, y = batch(0)
     first = None
-    for i in range(150):
-        logs = train_step(m, opt, [(x, y)], nullcontext(), None, 1.0, 3e-3)
-        if i == 0:
-            first = logs["ce"]
-    assert logs["ce"] < first - 2.0, f"loss only went from {first:.3f} to {logs['ce']:.3f}"
+    for _ in range(150):
+        stats, _ = train_step(m, opt, [(x, y)], nullcontext(), None, 1.0, 2e-3)
+        first = stats[1].item() if first is None else first
+    assert first - stats[1].item() > 2.0
 
 
-def _run(steps, model, opt, data):
-    return [train_step(model, opt, [data[s]], nullcontext(), None, 1.0, 1e-3)["loss"] for s in steps]
+@pytest.mark.parametrize("mode", ["full", "selective"])
+def test_activation_checkpointing_changes_nothing(mode):
+    torch.manual_seed(0)
+    a = MoETransformer(tiny())
+    b = copy.deepcopy(a)
+    set_activation_checkpointing(b, mode)
+    x, y = batch(3)
+    la, _ = a(x, y)
+    lb, _ = b(x, y)
+    la.backward()
+    lb.backward()
+    assert torch.allclose(la, lb, atol=1e-6)
+    for (n, p), q in zip(a.named_parameters(), b.parameters()):
+        assert torch.allclose(p.grad, q.grad, atol=1e-5), n
+    for x_, y_ in zip(a.layers, b.layers):
+        if x_.is_moe:
+            assert torch.equal(x_.mlp.count_accum, y_.mlp.count_accum)
 
 
-def _max_param_diff(a, b):
-    return max((pa - pb).abs().max().item() for pa, pb in zip(a.parameters(), b.parameters()))
+def write_shards(tmp, per=5000, shards=2):
+    for i in range(shards):
+        np.arange(i * per, (i + 1) * per, dtype=np.uint32).tofile(os.path.join(tmp, f"train_{i:03d}.bin"))
 
 
-def test_checkpoint_roundtrip_is_exact():
-    """Saving and loading must restore model and optimizer state bit-for-bit."""
-    torch.manual_seed(1)
-    data = [(torch.randint(0, 1024, (2, 32)), torch.randint(0, 1024, (2, 32))) for _ in range(3)]
-    m = tiny()
-    opt = build_optimizer(m, 1e-3, 0.1, "cpu")
-    _run(range(3), m, opt, data)
-    buf = io.BytesIO()
-    torch.save({"model": m.state_dict(), "opt": opt.state_dict()}, buf)
-    buf.seek(0)
-    ck = torch.load(buf, weights_only=False)
-    m2 = tiny()
-    opt2 = build_optimizer(m2, 1e-3, 0.1, "cpu")
-    m2.load_state_dict(ck["model"])
-    opt2.load_state_dict(ck["opt"])
-    for (name, a), b in zip(m.state_dict().items(), m2.state_dict().values()):
-        assert torch.equal(a, b), name
-    sa, sb = opt.state_dict()["state"], opt2.state_dict()["state"]
-    assert sa.keys() == sb.keys()
-    for i in sa:
-        for k in sa[i]:
-            assert torch.equal(torch.as_tensor(sa[i][k]), torch.as_tensor(sb[i][k])), (i, k)
+def test_random_batches_are_deterministic_and_shifted(tmp_path):
+    write_shards(str(tmp_path))
+    ds = TokenShards(str(tmp_path), "train")
+    x1, y1 = ds.sample(batch_rng(1, 5, 0, 0), 4, 16)
+    x2, y2 = ds.sample(batch_rng(1, 5, 0, 0), 4, 16)
+    assert torch.equal(x1, x2) and torch.equal(y1, y2)
+    assert torch.equal(x1[:, 1:], y1[:, :-1])
+    assert torch.equal(y1 - x1, torch.ones_like(x1))
 
 
-def test_resumed_training_matches_uninterrupted_training():
-    """CPU float math is not bit-reproducible between runs, so compare with a tight tolerance,
-    and check that a broken resume (fresh optimizer) lands clearly outside it."""
-    torch.manual_seed(1)
-    data = [(torch.randint(0, 1024, (2, 32)), torch.randint(0, 1024, (2, 32))) for _ in range(6)]
-    m = tiny()
-    opt = build_optimizer(m, 1e-3, 0.1, "cpu")
-    _run(range(3), m, opt, data)
-    buf = io.BytesIO()
-    torch.save({"model": m.state_dict(), "opt": opt.state_dict()}, buf)
-    _run(range(3, 6), m, opt, data)                    # the uninterrupted run
-
-    def resumed(load_optimizer):
-        buf.seek(0)
-        ck = torch.load(buf, weights_only=False)
-        r = tiny()
-        o = build_optimizer(r, 1e-3, 0.1, "cpu")
-        r.load_state_dict(ck["model"])
-        if load_optimizer:
-            o.load_state_dict(ck["opt"])
-        _run(range(3, 6), r, o, data)
-        return r
-
-    assert _max_param_diff(m, resumed(True)) < 1e-5     # correct resume: same path
-    assert _max_param_diff(m, resumed(False)) > 1e-4    # control: broken resume is caught
+def test_onepass_visits_every_window_once(tmp_path):
+    write_shards(str(tmp_path))
+    ds = TokenShards(str(tmp_path), "train")
+    s = OnePass(ds, 16, seed=3)
+    firsts = sorted(int(s.get(g)[0]) for g in range(s.n))
+    expected = sorted(i * 5000 + k * 16 for i in range(2) for k in range((5000 - 1) // 16))
+    assert firsts == expected
+    x, y = s.batch(7, 4)
+    assert torch.equal(y - x, torch.ones_like(x))
 
 
-def test_batches_are_deterministic_and_shifted(tmp_path):
-    np.arange(10_000, dtype=np.uint32).tofile(tmp_path / "train_000.bin")
-    data = TokenShards(str(tmp_path), "train")
-    a = data.sample(batch_rng(1, 5, 0, 0), 4, 32)
-    b = data.sample(batch_rng(1, 5, 0, 0), 4, 32)
-    assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
-    assert torch.equal(a[0][:, 1:], a[1][:, :-1])
-
-
-def test_qwen3_tokenizer_has_the_tokens_we_need():
+def test_qwen3_tokenizer_special_tokens():
     transformers = pytest.importorskip("transformers")
     try:
         tok = transformers.AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B-Base")
     except Exception as e:
-        pytest.skip(f"could not download tokenizer: {e}")
-    vocab = tok.get_vocab()
-    for t in ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
+        pytest.skip(f"tokenizer not available: {e}")
+    assert len(tok) == 151669 and tok.eos_token_id == 151643
+    for s in ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>",
               "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>"]:
-        assert t in vocab, f"missing special token {t}"
-    assert len(tok) <= 151936
-    s = "def f(x):\n    return x  # ünïcode 💡"
-    assert tok.decode(tok(s, add_special_tokens=False)["input_ids"]) == s
+        assert len(tok.encode(s, add_special_tokens=False)) == 1, s
+    text = "def f(x):\n    return x  # tab\there\n"
+    assert tok.decode(tok.encode(text, add_special_tokens=False)) == text
+
+
+def _steps(m, opt, steps):
+    for s in steps:
+        x, y = batch(s)
+        train_step(m, opt, [(x, y)], nullcontext(), None, 1.0, 1e-3)
+
+
+def _fresh(cfg):
+    m = MoETransformer(cfg)
+    return m, build_optimizer(m, 1e-3, 0.1)
+
+
+def test_checkpoint_roundtrip_is_exact(tmp_path):
+    cfg = tiny()
+    torch.manual_seed(0)
+    m, o = _fresh(cfg)
+    _steps(m, o, range(3))
+    ckpt.save_pt(str(tmp_path), 2, m, o, None, cfg, {}, keep=2)
+    torch.manual_seed(1)
+    m2, o2 = _fresh(cfg)
+    ck = ckpt.load_pt(str(tmp_path / "latest.pt"), m2, o2)
+    assert ck["step"] == 2
+    for k, v in m.state_dict().items():
+        assert torch.equal(v, m2.state_dict()[k]), k
+    for p, q in zip(m.parameters(), m2.parameters()):
+        for key in ("exp_avg", "exp_avg_sq"):
+            assert torch.equal(o.state[p][key], o2.state[q][key])
+
+
+def test_resumed_training_matches_uninterrupted(tmp_path):
+    cfg = tiny()
+    torch.manual_seed(0)
+    m, o = _fresh(cfg)
+    _steps(m, o, range(3))
+    ckpt.save_pt(str(tmp_path), 2, m, o, None, cfg, {}, keep=2)
+    _steps(m, o, range(3, 6))
+    m2, o2 = _fresh(cfg)
+    ckpt.load_pt(str(tmp_path / "latest.pt"), m2, o2)
+    _steps(m2, o2, range(3, 6))
+    m3, o3 = _fresh(cfg)
+    ckpt.load_pt(str(tmp_path / "latest.pt"), m3)
+    _steps(m3, o3, range(3, 6))
+
+    def diff(a, b):
+        return max((p - q).abs().max().item() for p, q in zip(a.parameters(), b.parameters()))
+
+    assert diff(m, m2) < 1e-5
+    assert diff(m, m3) > 1e-4

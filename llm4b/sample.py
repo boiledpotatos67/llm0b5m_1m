@@ -1,31 +1,29 @@
-"""Generate text from a checkpoint:  python -m llm4b.sample --ckpt runs/micro/latest.pt --prompt "Once"."""
 import argparse
 
 import torch
 
-from .config import ModelConfig
-from .model import MoETransformer
+from .ckpt import load_model
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
-    ap.add_argument("--prompt", default="The history of mathematics")
+    ap.add_argument("--prompt", default="The meaning of life is")
     ap.add_argument("--max_new_tokens", type=int, default=100)
     ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--top_p", type=float, default=0.95)
     ap.add_argument("--tokenizer", default="Qwen/Qwen3-0.6B-Base")
-    args = ap.parse_args()
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
     from transformers import AutoTokenizer
-
-    ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
-    model = MoETransformer(ModelConfig(**ck["config"]))
-    model.load_state_dict(ck["model"])
-    model.eval()
-    tok = AutoTokenizer.from_pretrained(args.tokenizer)
-    ids = torch.tensor([tok(args.prompt, add_special_tokens=False)["input_ids"]])
-    out = model.generate(ids, args.max_new_tokens, args.temperature,
-                         eos_id=tok.convert_tokens_to_ids("<|endoftext|>"))
-    print(tok.decode(out[0]))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
+    torch.manual_seed(a.seed)
+    tok = AutoTokenizer.from_pretrained(a.tokenizer)
+    model = load_model(a.ckpt, dev)
+    idx = torch.tensor([tok.encode(a.prompt)], device=dev)
+    out = model.generate(idx, a.max_new_tokens, a.temperature, a.top_p, eos_id=tok.eos_token_id)
+    print(tok.decode(out[0].tolist()))
 
 
 if __name__ == "__main__":
