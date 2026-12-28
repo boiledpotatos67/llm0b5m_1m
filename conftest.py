@@ -1,1 +1,1 @@
-# Lets pytest import the llm4b package from the project root.
+# Lets pytest import the llm0b_0m package from the project root.

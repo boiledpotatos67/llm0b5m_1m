@@ -10,12 +10,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from llm4b import ckpt
-from llm4b.config import get_config
-from llm4b.data import OnePass, TokenShards, batch_rng
-from llm4b.model import (MoETransformer, count_parameters, gmm_reference, grouped_experts, grouped_supported,
+from llm0b_0m import ckpt
+from llm0b_0m.config import get_config
+from llm0b_0m.data import OnePass, TokenShards, batch_rng
+from llm0b_0m.model import (MoETransformer, count_parameters, gmm_reference, grouped_experts, grouped_supported,
                          loop_experts, set_activation_checkpointing)
-from llm4b.train import build_optimizer, train_step
+from llm0b_0m.train import build_optimizer, train_step
 
 size_fields = {"name", "d_model", "n_layers", "dense_ffn_hidden", "n_heads", "n_kv_heads", "expert_hidden", "max_seq_len"}
 

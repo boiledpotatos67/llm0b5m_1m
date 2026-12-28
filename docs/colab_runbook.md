@@ -19,8 +19,8 @@ Conventions:
 4. Recommended: tokenize the 1B-token dataset on your Mac, which is about 7× faster than Colab's CPU, then upload it:
    ```bash
    cd ~/Desktop/llm4b_project && source .venv/bin/activate
-   python -m llm4b.prepare_data --out_dir data_1b --train_tokens 1e9
-   hf upload <your-hf-username>/llm4b-tokens-1b data_1b . --repo-type dataset --private
+   python -m llm0b_0m.prepare_data --out_dir data_1b --train_tokens 1e9
+   hf upload <your-hf-username>/llm0b_0m-tokens-1b data_1b . --repo-type dataset --private
    ```
 
 ## 1. Open Colab and pick a GPU
@@ -38,7 +38,7 @@ import os
 drive.mount("/content/drive")
 os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
 os.environ["GH"] = userdata.get("GITHUB_TOKEN")
-os.environ["RUNS"] = "/content/drive/MyDrive/llm4b/runs"
+os.environ["RUNS"] = "/content/drive/MyDrive/llm0b_0m/runs"
 os.environ["PYTHONUNBUFFERED"] = "1"
 ```
 
@@ -56,7 +56,7 @@ If your branch is called `master`, replace `main` in the pull line.
 **Cell C** checks the GPU and shows which precision and expert kernel training will use:
 ```
 !nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-!python -c "import torch; from llm4b.model import grouped_supported as g; c = torch.cuda.get_device_capability(); dt = torch.bfloat16 if c[0] >= 8 else torch.float16; print('torch', torch.__version__, '| capability', c, '| precision', 'bf16' if c[0] >= 8 else 'fp16', '| experts', 'grouped' if g('cuda', dt) else 'loop')"
+!python -c "import torch; from llm0b_0m.model import grouped_supported as g; c = torch.cuda.get_device_capability(); dt = torch.bfloat16 if c[0] >= 8 else torch.float16; print('torch', torch.__version__, '| capability', c, '| precision', 'bf16' if c[0] >= 8 else 'fp16', '| experts', 'grouped' if g('cuda', dt) else 'loop')"
 ```
 | GPU | Expected |
 |---|---|
@@ -80,7 +80,7 @@ If your branch is called `master`, replace `main` in the pull line.
 ## 4. Smoke data (10M tokens, 1–2 minutes)
 
 ```
-!python -m llm4b.prepare_data --out_dir /content/smoke_data --train_tokens 1e7
+!python -m llm0b_0m.prepare_data --out_dir /content/smoke_data --train_tokens 1e7
 ```
 This streams FineWeb-Edu, tokenizes it with the Qwen3 tokenizer and writes 5M validation and 10M training tokens to local disk. Local disk is wiped between sessions, but this is quick to redo.
 
@@ -89,7 +89,7 @@ Ignore any `Bad file descriptor ... Retrying` line at the end.
 ## 5. Smoke training (99 steps)
 
 ```
-!python -m llm4b.train --preset micro_0p1b --data_dir /content/smoke_data --out_dir $RUNS/smoke --micro_batch 16 --train_tokens 2.6e7 --warmup_steps 20 --eval_every 50 --save_every 50 --log_every 5 --keep_checkpoints 2
+!python -m llm0b_0m.train --preset micro_0p1b --data_dir /content/smoke_data --out_dir $RUNS/smoke --micro_batch 16 --train_tokens 2.6e7 --warmup_steps 20 --eval_every 50 --save_every 50 --log_every 5 --keep_checkpoints 2
 ```
 | Flag | Meaning |
 |---|---|
@@ -119,7 +119,7 @@ Run the step 5 command again with `--train_tokens 3.9e7`. Expect `resumed from s
 ## 7. Export to Hugging Face format and check parity
 
 ```
-!python -m llm4b.export_hf --ckpt $RUNS/smoke --out /content/exports/smoke --check
+!python -m llm0b_0m.export_hf --ckpt $RUNS/smoke --out /content/exports/smoke --check
 ```
 This writes `safetensors` files in the Qwen3-MoE format, loads them with `transformers` and compares outputs with our model.
 
@@ -130,7 +130,7 @@ Expect `"ok": true`, `max_logit_diff` below 0.001, `greedy_match: true`, and emp
 ## 8. Talk to it
 
 ```
-!python -m llm4b.chat $RUNS/smoke "The capital of France is" --raw --max_new_tokens 40
+!python -m llm0b_0m.chat $RUNS/smoke "The capital of France is" --raw --max_new_tokens 40
 ```
 After 100 steps, expect mostly noise with English-like fragments. That's normal. `--raw` is needed until SFT (batch 6). The interactive `>>>` mode works in a Mac terminal; in Colab, use this one-question form.
 
@@ -138,18 +138,18 @@ After 100 steps, expect mostly noise with English-like fragments. That's normal.
 
 **Data, option A** (prepared on your Mac in step 0, takes 1–2 minutes):
 ```
-!hf download <your-hf-username>/llm4b-tokens-1b --repo-type dataset --local-dir /content/data_1b
+!hf download <your-hf-username>/llm0b_0m-tokens-1b --repo-type dataset --local-dir /content/data_1b
 ```
 If `hf` isn't found, use `huggingface-cli download` with the same arguments.
 
 **Data, option B** (tokenize on Colab, about 80 minutes):
 ```
-!python -m llm4b.prepare_data --out_dir /content/data_1b --train_tokens 1e9
+!python -m llm0b_0m.prepare_data --out_dir /content/data_1b --train_tokens 1e9
 ```
 
 **Train:**
 ```
-!python -m llm4b.train --preset micro_0p1b --data_dir /content/data_1b --out_dir $RUNS/main_1b --micro_batch 16 --train_tokens 1e9 --warmup_steps 200 --save_every 100 --keep_checkpoints 2 --max_hours 3.5
+!python -m llm0b_0m.train --preset micro_0p1b --data_dir /content/data_1b --out_dir $RUNS/main_1b --micro_batch 16 --train_tokens 1e9 --warmup_steps 200 --save_every 100 --keep_checkpoints 2 --max_hours 3.5
 ```
 - That's 3,814 steps. After 3.5 hours the run saves and stops cleanly.
 - **Next session:** run step 2, get the data again (local disk was wiped), then run the same train cell. It resumes from Drive.
@@ -166,9 +166,9 @@ Watch for:
 
 These are short runs with identical data and seed. Compare their final `val ce`:
 ```
-!for ab in a2_mtp a3_sigmoid_bias a4_shared_expert a6_fine_experts; do python -m llm4b.train --preset micro_0p1b --ablation $ab --data_dir /content/data_1b --out_dir $RUNS/abl_$ab --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50; done
-!python -m llm4b.train --preset micro_0p1b --data_dir /content/data_1b --out_dir $RUNS/abl_base --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50
-!python -m llm4b.train --preset micro_0p1b --optimizer muon --data_dir /content/data_1b --out_dir $RUNS/abl_muon --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50
+!for ab in a2_mtp a3_sigmoid_bias a4_shared_expert a6_fine_experts; do python -m llm0b_0m.train --preset micro_0p1b --ablation $ab --data_dir /content/data_1b --out_dir $RUNS/abl_$ab --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50; done
+!python -m llm0b_0m.train --preset micro_0p1b --data_dir /content/data_1b --out_dir $RUNS/abl_base --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50
+!python -m llm0b_0m.train --preset micro_0p1b --optimizer muon --data_dir /content/data_1b --out_dir $RUNS/abl_muon --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50
 !grep -H "val ce" $RUNS/abl_*/train_log.txt
 ```
 Notes:
@@ -182,7 +182,7 @@ Notes:
 
 **Prepare** (about 10 minutes on Colab; needs the dataset terms from step 0):
 ```
-!python -m llm4b.prepare_mix --config configs/data_colab.yaml
+!python -m llm0b_0m.prepare_mix --config configs/data_colab.yaml
 ```
 - This writes `/content/data_mix/<source>/` for each source, plus `manifest.json` (datasets, token counts, FIM rate, licenses).
 - Half of the code documents are converted to fill-in-the-middle format.
@@ -195,7 +195,7 @@ Notes:
 
 **Train on the staged mix:**
 ```
-!python -m llm4b.train --preset micro_0p1b --mix configs/data_colab.yaml --out_dir $RUNS/mix --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 50 --save_every 50 --log_every 10
+!python -m llm0b_0m.train --preset micro_0p1b --mix configs/data_colab.yaml --out_dir $RUNS/mix --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 50 --save_every 50 --log_every 10
 ```
 What you should see:
 - One planned-windows line per source, with epochs. If a source shows many epochs, it's too small for the run.
@@ -210,11 +210,11 @@ Take any stable checkpoint and branch a short decay into a new folder. The learn
 
 From the mix run, using the decay mix only:
 ```
-!python -m llm4b.train --preset micro_0p1b --mix configs/data_colab.yaml --mix_stage decay --init_from $RUNS/mix --init_mode full --schedule decay --out_dir $RUNS/mix_decay --micro_batch 16 --train_tokens 1e7 --eval_every 19 --save_every 19 --log_every 5
+!python -m llm0b_0m.train --preset micro_0p1b --mix configs/data_colab.yaml --mix_stage decay --init_from $RUNS/mix --init_mode full --schedule decay --out_dir $RUNS/mix_decay --micro_batch 16 --train_tokens 1e7 --eval_every 19 --save_every 19 --log_every 5
 ```
 From the 1B run, on single-source data:
 ```
-!python -m llm4b.train --preset micro_0p1b --data_dir /content/data_1b --init_from $RUNS/main_1b --init_mode full --schedule decay --out_dir $RUNS/main_1b_decay --micro_batch 16 --train_tokens 2e7 --eval_every 38 --save_every 38 --log_every 10
+!python -m llm0b_0m.train --preset micro_0p1b --data_dir /content/data_1b --init_from $RUNS/main_1b --init_mode full --schedule decay --out_dir $RUNS/main_1b_decay --micro_batch 16 --train_tokens 2e7 --eval_every 38 --save_every 38 --log_every 10
 ```
 Expect `initialized from ... (full)`. The final `val ce` should come out below the source run's last `val ce`; decay usually gives a clear drop.
 
@@ -224,12 +224,12 @@ Expect `initialized from ... (full)`. The final `val ce` should come out below t
 
 **Prepare long documents:**
 ```
-!python -m llm4b.prepare_mix --config configs/data_long.yaml
+!python -m llm0b_0m.prepare_mix --config configs/data_long.yaml
 ```
 
 **Stage 1, 16k tokens:**
 ```
-!python -m llm4b.train --preset micro_0p1b --mix configs/data_long.yaml --init_from $RUNS/mix_decay --init_mode weights --max_seq_len 32768 --seq_len 16384 --micro_batch 1 --global_batch_tokens 262144 --ac full --schedule constant --lr 3e-4 --warmup_steps 10 --train_tokens 1e7 --out_dir $RUNS/long16k --eval_every 19 --eval_batches 2 --save_every 19 --log_every 2
+!python -m llm0b_0m.train --preset micro_0p1b --mix configs/data_long.yaml --init_from $RUNS/mix_decay --init_mode weights --max_seq_len 32768 --seq_len 16384 --micro_batch 1 --global_batch_tokens 262144 --ac full --schedule constant --lr 3e-4 --warmup_steps 10 --train_tokens 1e7 --out_dir $RUNS/long16k --eval_every 19 --eval_batches 2 --save_every 19 --log_every 2
 ```
 
 **Stage 2, 32k tokens:** same command with `--seq_len 32768 --init_from $RUNS/long16k --out_dir $RUNS/long32k`.
@@ -259,9 +259,9 @@ os.environ["PYTHONUNBUFFERED"] = "1"
 !git remote set-url origin https://github.com/boiledpotatos67/llm0b5m_1m.git
 !pip install -q -r requirements.txt
 !python -m pytest -q tests/test_parallel.py
-!python -m llm4b.prepare_data --out_dir /kaggle/working/smoke_data --train_tokens 1e7
-!torchrun --standalone --nproc_per_node 2 -m llm4b.train --preset micro_0p1b --data_dir /kaggle/working/smoke_data --out_dir /kaggle/working/runs/fsdp_ep --parallel fsdp --ep 2 --precision fp32 --ac selective --micro_batch 8 --global_batch_tokens 65536 --train_tokens 6.5e6 --warmup_steps 20 --log_every 5 --eval_every 50 --save_every 50
-!python -m llm4b.export_hf --ckpt /kaggle/working/runs/fsdp_ep --out /kaggle/working/exports/fsdp_ep --check
+!python -m llm0b_0m.prepare_data --out_dir /kaggle/working/smoke_data --train_tokens 1e7
+!torchrun --standalone --nproc_per_node 2 -m llm0b_0m.train --preset micro_0p1b --data_dir /kaggle/working/smoke_data --out_dir /kaggle/working/runs/fsdp_ep --parallel fsdp --ep 2 --precision fp32 --ac selective --micro_batch 8 --global_batch_tokens 65536 --train_tokens 6.5e6 --warmup_steps 20 --log_every 5 --eval_every 50 --save_every 50
+!python -m llm0b_0m.export_hf --ckpt /kaggle/working/runs/fsdp_ep --out /kaggle/working/exports/fsdp_ep --check
 ```
 - The parallel tests now run on two real GPUs over NCCL.
 - `--precision fp32` is there because T4 has no bf16 and FSDP mode doesn't do fp16.
@@ -287,7 +287,7 @@ os.environ["PYTHONUNBUFFERED"] = "1"
 | `[WATCH]` or `dead` > 0 after 500+ steps | Send me the log. We'll raise the aux coefficient. |
 | `rolled back to step ...` | The spike guard acted. Send me `incidents.jsonl`. |
 | 401/403 when downloading a dataset | Accept the dataset's terms on huggingface.co with the account that owns `HF_TOKEN`. |
-| Drive full | Use `--keep_checkpoints 1` and delete old runs under `MyDrive/llm4b/runs`. |
+| Drive full | Use `--keep_checkpoints 1` and delete old runs under `MyDrive/llm0b_0m/runs`. |
 
 ## 17. Checklist of what to send back
 
@@ -327,16 +327,16 @@ Cleaning runs inside `prepare_mix`, before tokenizing, in the doc's order: langu
 2. **Optional hidden holdout:** put your private problems in `data/holdout/*.jsonl`, one JSON object per line with `prompt` and `answer`. `data/` is git-ignored, so upload the folder to Colab yourself.
 3. **Prepare with cleaning.** It's the same command as step 11. The first run downloads the eval sets, the language-ID model (about 1.2 GB) and the quality classifier. Allow 15–25 minutes on Colab.
    ```
-   !python -m llm4b.prepare_mix --config configs/data_colab.yaml
+   !python -m llm0b_0m.prepare_mix --config configs/data_colab.yaml
    ```
 4. **See what each filter removed:**
    ```
-   !python -m llm4b.prepare_mix --config configs/data_colab.yaml --report
+   !python -m llm0b_0m.prepare_mix --config configs/data_colab.yaml --report
    ```
 5. **Decontamination log** (sets indexed, item counts, too-short items, errors): `!cat /content/data_mix/decontam_log.json`
 6. **Takedown rehearsal.** This lists the runs and checkpoints trained on a source and deletes nothing:
    ```
-   !python -m llm4b.takedown --data_dir /content/data_mix/code --runs $RUNS --reason "rehearsal" --dry_run
+   !python -m llm0b_0m.takedown --data_dir /content/data_mix/code --runs $RUNS --reason "rehearsal" --dry_run
    ```
    Without `--dry_run`, it deletes that source's shards, marks the source removed in `manifest.json` and appends a record to `takedowns.jsonl`.
 
@@ -354,10 +354,10 @@ These filters run in one Python process, which is fine for Colab-sized data. For
 
 **Train from one YAML file.** It covers everything from steps 5–13, and command-line flags still win:
 ```
-!python -m llm4b.train --config configs/micro_colab.yaml
-!python -m llm4b.train --config configs/micro_colab.yaml --lr 5e-4
-!python -m llm4b.train --config configs/micro_colab.yaml --optim.lr=5e-4
-!python -m llm4b.train --config configs/micro_colab.yaml --model_set aux_loss_coef=0.02
+!python -m llm0b_0m.train --config configs/micro_colab.yaml
+!python -m llm0b_0m.train --config configs/micro_colab.yaml --lr 5e-4
+!python -m llm0b_0m.train --config configs/micro_colab.yaml --optim.lr=5e-4
+!python -m llm0b_0m.train --config configs/micro_colab.yaml --model_set aux_loss_coef=0.02
 ```
 - The second and third lines do the same thing: a normal flag, or the same value written as a config path.
 - `--model_set` changes a model field without editing the file.
@@ -365,28 +365,28 @@ These filters run in one Python process, which is fine for Colab-sized data. For
 
 **RL switches (doc §7.3).** This shows whether a post-training job would run forced RL and self-RL, and why:
 ```
-!python -m llm4b.switches --config configs/micro_colab.yaml
-!LLM4B_DISABLE_RL=1 python -m llm4b.switches --config configs/micro_colab.yaml
-!python -m llm4b.switches --config configs/micro_colab.yaml --post_training.self_rl.enabled=true
+!python -m llm0b_0m.switches --config configs/micro_colab.yaml
+!LLM4B_DISABLE_RL=1 python -m llm0b_0m.switches --config configs/micro_colab.yaml
+!python -m llm0b_0m.switches --config configs/micro_colab.yaml --post_training.self_rl.enabled=true
 ```
 - Precedence: environment variable > command line > config file.
 - A `STOP_RL` or `STOP_SELF_RL` file in a run folder stops that stage. The post-training batches use these.
 
 **Dense control (doc §13).** `micro_dense`, `mini_dense` and `4b_dense` have every layer dense, sized to match the MoE presets' active compute:
 ```
-!python -m llm4b.train --preset micro_dense --data_dir /content/data_1b --out_dir $RUNS/dense_ctrl --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50
+!python -m llm0b_0m.train --preset micro_dense --data_dir /content/data_1b --out_dir $RUNS/dense_ctrl --micro_batch 16 --train_tokens 5e7 --warmup_steps 50 --eval_every 190 --save_every 190 --keep_checkpoints 1 --log_every 50
 ```
 Compare its final `val ce` with `abl_base` from step 10. At the same active compute, the MoE should come out lower.
 
 **Pin gate checkpoints (doc §17).** Pinned copies go to `pinned/` and are never deleted by `--keep_checkpoints`:
 ```
-!python -m llm4b.pin --run $RUNS/main_1b --label G1
+!python -m llm0b_0m.pin --run $RUNS/main_1b --label G1
 ```
 To pin automatically when certain steps are saved, add `--pin_steps 999,1999` to the train command.
 
 **Benchmark the expert kernels.** This prints tokens/s and memory for a full train step and for one MoE layer, for each expert path this GPU supports (loop everywhere, grouped on A100/L4/H100):
 ```
-!python -m llm4b.bench --preset micro_0p1b --micro_batch 8 --seq_len 1024
+!python -m llm0b_0m.bench --preset micro_0p1b --micro_batch 8 --seq_len 1024
 ```
 
 **Global-batch balancing (A7).** `--ablation a7_global_balance` computes the load-balancing loss from expert counts summed across all GPUs. On one GPU it's identical to the baseline; it only changes multi-GPU runs.
@@ -395,7 +395,9 @@ To pin automatically when certain steps are saved, add `--pin_steps 999,1999` to
 
 ## 20. Post-training: SFT → distillation → forced RL → self-RL (batches 6–7)
 
-We start from **Qwen3-0.6B-Base**, imported into our own model code: a 100M model trained on Colab is too weak to show what SFT and RL do. The code path is the same one the 4B model will use. On one T4, keep `--ac full` on (activation checkpointing) and expect the times below. `nvidia-smi` shows memory use. Every stage writes `latest.pt` into its `--out` folder, so `python -m llm4b.chat <folder>` works on any of them.
+> On Colab, keep outputs on Drive: use `$RUNS/post/...` wherever this section says `runs/post/...`.
+
+We start from **Qwen3-0.6B-Base**, imported into our own model code: a 100M model trained on Colab is too weak to show what SFT and RL do. The code path is the same one the 4B model will use. On one T4, keep `--ac full` on (activation checkpointing) and expect the times below. `nvidia-smi` shows memory use. Every stage writes `latest.pt` into its `--out` folder, so `python -m llm0b_0m.chat <folder>` works on any of them.
 
 ### 20.1 Update and run the new tests
 ```bash
@@ -403,24 +405,24 @@ cd /content/llm0b5m_1m && git pull
 pip install -q -r requirements.txt
 pytest -q tests/test_post.py
 ```
-**Expect:** `22 passed`. If something fails, paste the whole failure to me.
+**Expect:** `24 passed`. If something fails, paste the whole failure to me.
 
 ### 20.2 Smoke test on your pretrained micro model (2 minutes)
 ```bash
-python -m llm4b.sft --init runs/micro --out runs/post/micro_sft --n 200 --steps 20 --max_len 1024 --think_budget 768 --grad_accum 2
+python -m llm0b_0m.sft --init runs/micro --out runs/post/micro_sft --n 200 --steps 20 --max_len 1024 --think_budget 768 --grad_accum 2
 ```
 **What it does:** runs the full SFT path end to end (data download, filters, masked loss, saving). The answers will be nonsense; the point is that it runs and the loss goes down. Use your own pretraining output folder if it isn't `runs/micro`.
 
 ### 20.3 Import the open base model
 ```bash
-python -m llm4b.import_hf --repo Qwen/Qwen3-0.6B-Base --out runs/post/base --check
-python -m llm4b.chat runs/post/base "The capital of France is" --raw --max_new_tokens 20
+python -m llm0b_0m.import_hf --repo Qwen/Qwen3-0.6B-Base --out runs/post/base --check
+python -m llm0b_0m.chat runs/post/base "The capital of France is" --raw --max_new_tokens 20
 ```
 **Expect:** `import parity max_diff=… ok` (below 2e-3). Our model reproduces HF's logits, so the weights mapped correctly. The raw completion should be sensible English.
 
 ### 20.4 SFT (about 1 hour on a T4)
 ```bash
-python -m llm4b.sft --init runs/post/base --out runs/post/sft --n 4000 --think_ratio 0.6 --steps 300 \
+python -m llm0b_0m.sft --init runs/post/base --out runs/post/sft --n 4000 --think_ratio 0.6 --steps 300 \
   --max_len 4096 --think_budget 3072 --batch_size 1 --grad_accum 16 --lr 1e-5
 ```
 **What it does:** mixes 60% thinking examples (open-r1/Mixture-of-Thoughts) with 40% non-thinking chat (smoltalk), drops bad examples, and trains only on assistant tokens.
@@ -433,22 +435,22 @@ To stop early and still save, run `touch runs/post/sft/STOP`. If you run out of 
 
 ### 20.5 Chat with it
 ```bash
-python -m llm4b.chat runs/post/sft "A train travels 60 km in 45 minutes. What is its speed in km/h?"
-python -m llm4b.chat runs/post/sft "Say hi in five words." --no-think
+python -m llm0b_0m.chat runs/post/sft "A train travels 60 km in 45 minutes. What is its speed in km/h?"
+python -m llm0b_0m.chat runs/post/sft "Say hi in five words." --no-think
 ```
 **Expect:** a dim `Thinking...` block, `...done thinking.`, then the answer. `--no-think` skips the thinking block.
 
 ### 20.6 Loop detector: sample, label, calibrate
 ```bash
-python -m llm4b.loop_detector sample --ckpt runs/post/sft --out runs/post/loop_samples.jsonl --limit 30 --n 4
+python -m llm0b_0m.loop_detector sample --ckpt runs/post/sft --out runs/post/loop_samples.jsonl --limit 30 --n 4
 # open the file and set "loop": true / false on each row (aim for 100+ rows over time)
-python -m llm4b.loop_detector calibrate --labels runs/post/loop_samples.jsonl --min_precision 0.95
+python -m llm0b_0m.loop_detector calibrate --labels runs/post/loop_samples.jsonl --min_precision 0.95
 ```
 **What it does:** picks the span length and repeat count with the best recall at ≥95% precision. Put the `best:` values into `loop_detector.span_tokens` and `min_repeats` in the config.
 
 ### 20.7 On-policy distillation with stop supervision (about 40 minutes)
 ```bash
-python -m llm4b.opd --init runs/post/sft --out runs/post/opd --teacher Qwen/Qwen3-0.6B \
+python -m llm0b_0m.opd --init runs/post/sft --out runs/post/opd --teacher Qwen/Qwen3-0.6B \
   --steps 100 --prompts_per_step 2 --n 4 --max_new_tokens 1024 --lr 1e-6
 ```
 **What it does:** the student samples answers, the teacher scores every token, and the student is trained to lower reverse KL to the teacher. When the student finds the right math answer early but keeps thinking, a shortened copy (the thinking cut just after the answer first appears) is added as an SFT example. That is stop supervision.
@@ -460,14 +462,14 @@ On a bigger GPU, use a stronger teacher such as `Qwen/Qwen3-4B`.
 
 ### 20.8 Audit the verifiers before any RL
 ```bash
-python -m llm4b.audit verifiers
+python -m llm0b_0m.audit verifiers
 ```
 **Expect:** `verifier audit PASS`. This checks that every secure-code reference passes, every vulnerable variant and empty answer fails, and the math checker gets its known cases right. **Do not run RL if this fails:** RL learns to exploit a broken verifier.
 
 ### 20.9 Forced RL (DAPO) with fixed verifiers
 First run (about 1 hour, small settings):
 ```bash
-python -m llm4b.rl --config configs/post_colab.yaml --init runs/post/opd --out runs/post/rl \
+python -m llm0b_0m.rl --config configs/post_colab.yaml --init runs/post/opd --out runs/post/rl \
   --post_training.rl.steps=40 --post_training.rl.group_size=4 --post_training.rl.groups_per_step=2 \
   --post_training.rl.max_response_tokens=768 --post_training.rl.eval_every=10 --post_training.rl.dev_limit=16
 ```
@@ -486,25 +488,25 @@ python -m llm4b.rl --config configs/post_colab.yaml --init runs/post/opd --out r
 
 **Off switches:** any one of these stops RL.
 ```bash
-LLM4B_DISABLE_RL=1 python -m llm4b.rl ...           # prints "forced rl is off (env ...)"
-python -m llm4b.rl ... --post_training.rl.enabled=false
+LLM4B_DISABLE_RL=1 python -m llm0b_0m.rl ...           # prints "forced rl is off (env ...)"
+python -m llm0b_0m.rl ... --post_training.rl.enabled=false
 touch runs/post/rl/STOP_RL                           # live stop: reverts latest.pt to best.pt and logs an incident
 ```
 The secure-code tasks run their tests with your installed Python inside the sandbox. The sandbox is best effort (resource limits, no sockets, and a network namespace when `unshare` works); it is not a security boundary.
 
 ### 20.10 Human review of the verifier (validation gate)
 ```bash
-python -m llm4b.audit review --rollouts runs/post/rl/rollouts.jsonl --n 150 --out runs/post/review.csv
+python -m llm0b_0m.audit review --rollouts runs/post/rl/rollouts.jsonl --n 150 --out runs/post/review.csv
 # download review.csv, fill human_correct with 1 or 0, upload it back
-python -m llm4b.audit agreement --file runs/post/review.csv
+python -m llm0b_0m.audit agreement --file runs/post/review.csv
 ```
 **Gate:** agreement ≥ 0.90 and verifier false passes ≤ 2%. If it fails, show me the rows where you and the verifier disagree.
 
 ### 20.11 Self-RL (off by default)
 ```bash
-python -m llm4b.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self
+python -m llm0b_0m.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self
 # prints: self-rl is off (config) ...
-python -m llm4b.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self \
+python -m llm0b_0m.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self \
   --post_training.self_rl.enabled=true --post_training.self_rl.steps=20 --post_training.self_rl.group_size=4
 ```
 **What it does:** the model writes small programs. A program becomes a task only if both of these hold:
@@ -515,7 +517,7 @@ Training mixes in 30% real tasks, and a circuit breaker checks a held-out dev se
 
 **Deliberate breaker test** (do this once):
 ```bash
-python -m llm4b.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self_cb \
+python -m llm0b_0m.self_rl --config configs/post_colab.yaml --init runs/post/rl/best.pt --out runs/post/self_cb \
   --post_training.self_rl.enabled=true --post_training.self_rl.steps=2 \
   --post_training.self_rl.circuit_breaker.eval_every_steps=1 --post_training.self_rl.circuit_breaker.max_heldout_drop_pts=-1
 cat runs/post/self_cb/incidents.jsonl; ls runs/post/self_cb
@@ -527,7 +529,7 @@ cat runs/post/self_cb/incidents.jsonl; ls runs/post/self_cb
 
 ### 20.12 Export with the chat template and chat
 ```bash
-python -m llm4b.export_hf --ckpt runs/post/rl/best.pt --out exports/qwen06b-rl --check
+python -m llm0b_0m.export_hf --ckpt runs/post/rl/best.pt --out exports/qwen06b-rl --check
 python - <<'PY'
 from transformers import AutoTokenizer
 t = AutoTokenizer.from_pretrained("exports/qwen06b-rl")
@@ -540,13 +542,62 @@ PY
 - The parity check passes.
 - The second template output ends in `<think>\n\n</think>\n\n`, the same format our chat uses.
 
-If the export says the chat template anchor was not found, run `python -c "from llm4b.chat_format import write_template; write_template('exports/qwen06b-rl')"`.
+If the export says the chat template anchor was not found, run `python -c "from llm0b_0m.chat_format import write_template; write_template('exports/qwen06b-rl')"`.
 
 ### 20.13 What to send me when something breaks
 - The exact command.
 - The last 30 lines of output.
 - The matching `*_log.jsonl` tail (`tail -5 runs/post/<stage>/*_log.jsonl`).
 - `incidents.jsonl` if it exists.
+
+## 22. Tiny thinker: can our 100M model genuinely think?
+
+The 100M model trains on synthetic chained word problems with exact step-by-step solutions. It sees problems of 1–4 steps and is tested on 1–8, so **steps 5–8 are problems it has never seen**. It counts as genuine thinking if (a) accuracy with thinking on beats thinking off, and (b) accuracy at steps 5–8 holds up instead of collapsing. Run this after the 1B run, or between its sessions on its latest checkpoint; never while training is using the GPU.
+
+### 22.1 Make the data (a few minutes, CPU)
+```bash
+python -m llm0b_0m.tiny_thinker --show 2
+python -m llm0b_0m.tiny_thinker --out data/tiny_thinker
+python -m llm0b_0m.trace_data gsm8k --out data/gsm8k_think.jsonl
+python -m llm0b_0m.trace_data mix --inputs data/tiny_thinker/sft_think.jsonl data/gsm8k_think.jsonl --out data/think_mix.jsonl
+```
+**Expect:** two example problems with their thinking, then counts of about 100k think / 40k nothink / 5k RL tasks / 400 eval, then about 7,473 GSM8K traces.
+
+### 22.2 SFT the micro model (about 1 hour on a T4)
+```bash
+python -m llm0b_0m.sft --init $RUNS/main_1b --out $RUNS/thinker/sft --think_data data/think_mix.jsonl \
+  --nothink_data data/tiny_thinker/sft_nothink.jsonl --n 100000 --think_ratio 0.7 --max_len 768 --think_budget 512 \
+  --steps 3000 --lr 2e-4 --batch_size 8 --grad_accum 4 --ac none
+```
+
+### 22.3 Measure: thinking on vs off, by step count
+```bash
+python -m llm0b_0m.think_eval --ckpt $RUNS/thinker/sft --tasks data/tiny_thinker/eval.jsonl --out $RUNS/thinker/eval_sft.json
+python -m llm0b_0m.think_eval --ckpt $RUNS/thinker/sft --tasks gsm8k --limit 100
+```
+**Read the table:** one row per step count, with think, nothink and delta columns. Steps 5–8 are the unseen ones.
+
+### 22.4 Distill from a bigger Qwen3 teacher
+```bash
+python -m llm0b_0m.opd --init $RUNS/thinker/sft --out $RUNS/thinker/opd --teacher Qwen/Qwen3-1.7B \
+  --math data/tiny_thinker/rl_tasks.jsonl --instructions none --steps 200 --n 8 --max_new_tokens 384 --lr 1e-5 --ac none
+```
+Optional off-policy traces (slow on a T4, about 10–15 s per prompt):
+```bash
+python -m llm0b_0m.trace_data teacher --teacher Qwen/Qwen3-1.7B --tasks gsm8k --limit 300 --out data/teacher_traces.jsonl
+```
+
+### 22.5 RL with the exact-answer verifier
+```bash
+python -m llm0b_0m.rl --config configs/micro_thinker.yaml --init $RUNS/thinker/opd --out $RUNS/thinker/rl
+```
+
+### 22.6 Final measurement
+```bash
+python -m llm0b_0m.think_eval --ckpt $RUNS/thinker/rl/best.pt --tasks data/tiny_thinker/eval.jsonl --out $RUNS/thinker/eval_rl.json
+```
+Compare `eval_sft.json` with `eval_rl.json`. Send me both tables.
+
 
 ## 21. Coming later (batch 8, after training)
 - **Eval suites:** reasoning, code, security, safety, loops, adversarial loops, premature conclusion, reliability (3 seeds at temperatures 0.6 and 0.0).

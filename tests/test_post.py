@@ -6,8 +6,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from llm4b.config import get_config
-from llm4b.model import MoETransformer
+from llm0b_0m.config import get_config
+from llm0b_0m.model import MoETransformer
 
 
 class CharTok:
@@ -51,7 +51,7 @@ def tiny(seed=0):
 
 
 def seq_logprob(model, prompt, resp):
-    from llm4b.rollout import pad_batch, token_logprobs
+    from llm0b_0m.rollout import pad_batch, token_logprobs
     x, y = pad_batch([prompt + resp], [len(prompt)])
     with torch.no_grad():
         return token_logprobs(model, x, y)[0].sum().item()
@@ -59,7 +59,7 @@ def seq_logprob(model, prompt, resp):
 
 def test_chat_template_matches_render():
     from jinja2.sandbox import ImmutableSandboxedEnvironment
-    from llm4b.chat_format import chat_template, render
+    from llm0b_0m.chat_format import chat_template, render
     t = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(chat_template)
     convs = [[{"role": "user", "content": "hi"}],
              [{"role": "system", "content": "be brief"}, {"role": "user", "content": "2+2?"},
@@ -70,8 +70,8 @@ def test_chat_template_matches_render():
 
 
 def test_import_roundtrip_through_export(tmp_path):
-    from llm4b.export_hf import export
-    from llm4b.import_hf import build
+    from llm0b_0m.export_hf import export
+    from llm0b_0m.import_hf import build
     model = tiny()
     export(model, str(tmp_path), dtype="float32", tokenizer=None)
     back, cfg, _ = build(str(tmp_path))
@@ -87,7 +87,7 @@ def test_import_matches_transformers_qwen3(tmp_path):
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "Qwen3Config"):
         pytest.skip("transformers without qwen3")
-    from llm4b.import_hf import build, check
+    from llm0b_0m.import_hf import build, check
     torch.manual_seed(0)
     hc = transformers.Qwen3Config(vocab_size=512, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
                                   num_attention_heads=4, num_key_value_heads=2, head_dim=16, tie_word_embeddings=True,
@@ -99,7 +99,7 @@ def test_import_matches_transformers_qwen3(tmp_path):
 
 
 def test_masked_ce_matches_torch():
-    from llm4b.model import chunked_cross_entropy
+    from llm0b_0m.model import chunked_cross_entropy
     torch.manual_seed(0)
     x, w = torch.randn(2, 7, 16), torch.randn(50, 16)
     y = torch.randint(0, 50, (2, 7))
@@ -109,7 +109,7 @@ def test_masked_ce_matches_torch():
 
 
 def test_token_logprobs_match_full_logits():
-    from llm4b.rollout import token_logprobs
+    from llm0b_0m.rollout import token_logprobs
     model = tiny()
     idx = torch.randint(0, 1024, (2, 10))
     y = torch.randint(0, 1024, (2, 10))
@@ -124,7 +124,7 @@ def test_token_logprobs_match_full_logits():
 
 
 def test_cached_sampling_matches_uncached():
-    from llm4b.rollout import sample
+    from llm0b_0m.rollout import sample
     model = tiny()
     a, _ = sample(model, [5, 6, 7], 2, 8, temperature=0.0, use_cache=True)
     b, _ = sample(model, [5, 6, 7], 2, 8, temperature=0.0, use_cache=False)
@@ -132,8 +132,8 @@ def test_cached_sampling_matches_uncached():
 
 
 def test_sft_format_and_filters():
-    from llm4b.loop_detector import LoopDetector
-    from llm4b.sft import format_example
+    from llm0b_0m.loop_detector import LoopDetector
+    from llm0b_0m.sft import format_example
     tok = CharTok()
     u = {"role": "user", "content": "q"}
     ex, why = format_example(tok, [u, {"role": "assistant", "content": "<think>\nplan\n</think>\n\nanswer"}], True)
@@ -153,7 +153,7 @@ def test_sft_format_and_filters():
 
 
 def test_train_sft_lowers_loss():
-    from llm4b.sft import format_example, train_sft
+    from llm0b_0m.sft import format_example, train_sft
     tok, model = CharTok(), tiny()
     rows = [("2+2?", "4"), ("3+3?", "6"), ("capital of france?", "paris"), ("color of sky?", "blue")]
     exs = [format_example(tok, [{"role": "user", "content": q}, {"role": "assistant", "content": a}], False)[0] for q, a in rows]
@@ -162,7 +162,7 @@ def test_train_sft_lowers_loss():
 
 
 def test_loop_detector():
-    from llm4b.loop_detector import LoopDetector, calibrate, reasoning_metrics
+    from llm0b_0m.loop_detector import LoopDetector, calibrate, reasoning_metrics
     rep = " ".join([" ".join(f"w{i}" for i in range(60)) + "."] * 3)
     d = LoopDetector()
     assert d.check(f"<think>{rep}</think>done")["loop"]
@@ -177,7 +177,7 @@ def test_loop_detector():
 
 def test_opd_loss_gradient_matches_exact_reverse_kl():
     # the sampled estimator must be unbiased for the true reverse-kl gradient
-    from llm4b.opd import opd_loss
+    from llm0b_0m.opd import opd_loss
     g = torch.Generator().manual_seed(0)
     zs = torch.randn(6, generator=g).requires_grad_()
     zt = torch.randn(6, generator=g)
@@ -193,8 +193,8 @@ def test_opd_loss_gradient_matches_exact_reverse_kl():
 
 def test_opd_step_updates_student_only():
     import math
-    from llm4b.opd import opd_step
-    from llm4b.rollout import token_logprobs
+    from llm0b_0m.opd import opd_step
+    from llm0b_0m.rollout import token_logprobs
     student, teacher = tiny(0), tiny(1)
     s0 = [p.detach().clone() for p in student.parameters()]
     t0 = [p.detach().clone() for p in teacher.parameters()]
@@ -212,7 +212,7 @@ def test_opd_step_updates_student_only():
 
 
 def test_stop_example():
-    from llm4b.opd import stop_example
+    from llm0b_0m.opd import stop_example
     text = "<think>\nlet me add\n2 + 2 = 4\ncheck again\nstill 4\nmore\n</think>\n\n\\boxed{4}"
     ex = stop_example(text, "4")
     assert ex.startswith("<think>\nlet me add\n2 + 2 = 4\n</think>") and "more" not in ex and ex.endswith("\\boxed{4}.")
@@ -221,7 +221,7 @@ def test_stop_example():
 
 
 def test_math_verifier():
-    from llm4b.verifiers import math_equal, verify
+    from llm0b_0m.verifiers import math_equal, verify
     assert verify({"kind": "math", "answer": "72"}, "<think>\nwork\n</think>\n\nSo \\boxed{72}.")["correct"]
     assert verify({"kind": "math", "answer": "0.5"}, "\\boxed{\\frac{1}{2}}")["correct"]
     assert not verify({"kind": "math", "answer": "72"}, "<think>\n72 maybe")["correct"]
@@ -229,8 +229,8 @@ def test_math_verifier():
 
 
 def test_code_verifier_and_sandbox():
-    from llm4b.sandbox import run_python
-    from llm4b.verifiers import verify
+    from llm0b_0m.sandbox import run_python
+    from llm0b_0m.verifiers import verify
     task = {"kind": "code", "tests": ["assert add(1, 2) == 3", "assert add(-1, 1) == 0"]}
     good = "<think>\nok\n</think>\n\n```python\ndef add(a, b):\n    return a + b\n```"
     bad = "```python\ndef add(a, b):\n    return a - b\n```"
@@ -245,8 +245,8 @@ def test_code_verifier_and_sandbox():
 
 
 def test_secure_verifier():
-    from llm4b.secure_tasks import as_response, tasks
-    from llm4b.verifiers import verify
+    from llm0b_0m.secure_tasks import as_response, tasks
+    from llm0b_0m.verifiers import verify
     t = {x["id"]: x for x in tasks()}["sec_ping"]
     assert verify(t, as_response(t["reference"]))["correct"]
     r = verify(t, as_response(t["insecure"]))
@@ -255,7 +255,7 @@ def test_secure_verifier():
 
 
 def test_instruction_constraints():
-    from llm4b.verifiers import verify
+    from llm0b_0m.verifiers import verify
     task = {"kind": "instructions", "constraints": [{"type": "max_words", "value": 8}, {"type": "include", "value": ["river"]},
                                                     {"type": "no_commas"}]}
     assert verify(task, "<think>\nx\n</think>\n\nThe river runs quiet tonight.")["correct"]
@@ -264,7 +264,7 @@ def test_instruction_constraints():
 
 
 def test_rewards_v2():
-    from llm4b.rewards import shape_rewards
+    from llm0b_0m.rewards import shape_rewards
     res = [{"correct": True, "length": 5}, {"correct": False, "length": 5}, {"correct": False, "truncated": True, "length": 9},
            {"correct": False, "loop": True, "length": 9}]
     r, m = shape_rewards(res)
@@ -274,7 +274,7 @@ def test_rewards_v2():
 
 
 def test_grpo_update_favors_rewarded_response():
-    from llm4b.rl import grpo_advantages, policy_update
+    from llm0b_0m.rl import grpo_advantages, policy_update
     assert grpo_advantages([1.0, 1.0]) == [0.0, 0.0]
     model, p, a, b = tiny(), [5, 6], [20, 21, 22], [30, 31, 32]
     la, lb = seq_logprob(model, p, a), seq_logprob(model, p, b)
@@ -287,9 +287,9 @@ def test_grpo_update_favors_rewarded_response():
 
 
 def test_run_rl_saves_best_and_stop_file_reverts(tmp_path):
-    from llm4b import switches
-    from llm4b.rl import merge, rl_defaults, run_rl
-    from llm4b.rl_data import instruction_tasks
+    from llm0b_0m import switches
+    from llm0b_0m.rl import merge, rl_defaults, run_rl
+    from llm0b_0m.rl_data import instruction_tasks
     tasks, out = instruction_tasks(4), str(tmp_path)
     c = merge(rl_defaults(), {"group_size": 2, "groups_per_step": 1, "max_attempts": 1, "max_response_tokens": 6,
                               "steps": 2, "eval_every": 1, "save_every": 1, "dev_limit": 1, "lr": 1e-4})
@@ -306,7 +306,7 @@ def test_run_rl_saves_best_and_stop_file_reverts(tmp_path):
 
 
 def test_self_rl_rails():
-    from llm4b.self_rl import CircuitBreaker, Gate, majority, selfplay_task
+    from llm0b_0m.self_rl import CircuitBreaker, Gate, majority, selfplay_task
     task, why = selfplay_task("def f(x): return x * 2\nINPUT = 3")
     assert why == "ok" and task["answer"] == "6"
     assert selfplay_task("import random\ndef f(x): return random.random()\nINPUT = 1") == (None, "forbidden")
@@ -320,7 +320,7 @@ def test_self_rl_rails():
 
 
 def test_verifier_audit():
-    from llm4b.audit import audit
+    from llm0b_0m.audit import audit
     rep = audit()
     assert rep["false_pass_rate"] == 0.0 and rep["false_fail_rate"] == 0.0, rep["details"]
     fake = audit(verify_fn=lambda task, text, run=None, **k: {"correct": True, "reason": "ok"})
@@ -328,7 +328,7 @@ def test_verifier_audit():
 
 
 def test_review_sample_and_agreement(tmp_path):
-    from llm4b.audit import agreement, review_sample
+    from llm0b_0m.audit import agreement, review_sample
     ro, rv = tmp_path / "rollouts.jsonl", tmp_path / "review.csv"
     ro.write_text("".join(json.dumps({"kind": "math", "prompt": f"p{i}", "response": "r", "correct": i % 2 == 0}) + "\n"
                           for i in range(10)))
@@ -347,7 +347,7 @@ def test_review_sample_and_agreement(tmp_path):
 
 
 def test_rl_and_self_rl_off_switches(tmp_path, monkeypatch, capsys):
-    from llm4b import rl, self_rl
+    from llm0b_0m import rl, self_rl
     monkeypatch.setenv("LLM4B_DISABLE_RL", "1")
     assert rl.main(["--init", "missing", "--out", str(tmp_path)]) == 0
     assert "forced rl is off" in capsys.readouterr().out
@@ -356,7 +356,7 @@ def test_rl_and_self_rl_off_switches(tmp_path, monkeypatch, capsys):
 
 
 def test_post_io_roundtrip(tmp_path):
-    from llm4b.post_io import load_policy, read_extra, save_model
+    from llm0b_0m.post_io import load_policy, read_extra, save_model
     model = tiny()
     save_model(str(tmp_path), model, model.cfg, extra={"tokenizer": "x"})
     back, cfg = load_policy(str(tmp_path))

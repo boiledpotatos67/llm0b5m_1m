@@ -21,7 +21,7 @@ def run_case(case, out, nproc=2, timeout=300):
     device = "cuda" if torch.cuda.device_count() >= nproc else "cpu"
     cmd = [sys.executable, "-m", "torch.distributed.run", "--nnodes=1", f"--nproc_per_node={nproc}",
            "--master_addr=127.0.0.1", f"--master_port={free_port()}",
-           "-m", "llm4b.dist_check", "--case", case, "--out", str(out), "--device", device]
+           "-m", "llm0b_0m.dist_check", "--case", case, "--out", str(out), "--device", device]
     env = dict(os.environ, OMP_NUM_THREADS="1")
     if device == "cpu":
         env.setdefault("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
@@ -47,7 +47,7 @@ def test_distributed_matches_single_process(case, tmp_path):
 def test_sharded_checkpoint_resume_and_offline_load(tmp_path):
     r = run_case("dcp", tmp_path)
     assert r["ok"], r
-    from llm4b.ckpt import load_model
+    from llm0b_0m.ckpt import load_model
     got = load_model(str(tmp_path / "dcp_0000001")).state_dict()
     for k, v in torch.load(tmp_path / "s2.pt").items():
         assert torch.equal(got[k], v), k

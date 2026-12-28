@@ -3,8 +3,8 @@ import os
 import pytest
 import torch
 
-from llm4b.config import get_config
-from llm4b.model import MoETransformer
+from llm0b_0m.config import get_config
+from llm0b_0m.model import MoETransformer
 
 
 def model():
@@ -45,7 +45,7 @@ def test_generate_with_and_without_cache_agree():
 @pytest.mark.parametrize("dtype,shard_gb", [("float32", 2.0), ("bfloat16", 0.001)])
 def test_export_matches_transformers(tmp_path, dtype, shard_gb):
     pytest.importorskip("transformers")
-    from llm4b.export_hf import check_parity, export
+    from llm0b_0m.export_hf import check_parity, export
     m = model()
     export(m, str(tmp_path), dtype=dtype, max_shard_gb=shard_gb)
     if shard_gb < 1:

@@ -4,12 +4,12 @@ from contextlib import nullcontext
 import pytest
 import torch
 
-from llm4b import parallel as par
-from llm4b.config import get_config
-from llm4b.guard import SpikeGuard
-from llm4b.model import MoETransformer, count_parameters, init_local
-from llm4b.muon import zeropower
-from llm4b.train import make_optimizer, train_step
+from llm0b_0m import parallel as par
+from llm0b_0m.config import get_config
+from llm0b_0m.guard import SpikeGuard
+from llm0b_0m.model import MoETransformer, count_parameters, init_local
+from llm0b_0m.muon import zeropower
+from llm0b_0m.train import make_optimizer, train_step
 
 
 def batch(seed, rows=4, t=32):
@@ -110,7 +110,7 @@ def test_sigmoid_router_bias_moves_toward_balance():
 
 def test_mtp_adds_a_loss_and_is_dropped_from_export(tmp_path):
     pytest.importorskip("transformers")
-    from llm4b.export_hf import check_parity, export
+    from llm0b_0m.export_hf import check_parity, export
     torch.manual_seed(0)
     m = MoETransformer(get_config("tiny_test", "a2_mtp"))
     x, y = batch(3)
@@ -123,7 +123,7 @@ def test_mtp_adds_a_loss_and_is_dropped_from_export(tmp_path):
 
 @pytest.mark.parametrize("ablation", ["a3_sigmoid_bias", "a4_shared_expert", "a5_local_global"])
 def test_export_refuses_what_qwen3_cannot_load(tmp_path, ablation):
-    from llm4b.export_hf import export
+    from llm0b_0m.export_hf import export
     m = MoETransformer(get_config("tiny_test", ablation))
     with pytest.raises(ValueError):
         export(m, str(tmp_path), dtype="float32")

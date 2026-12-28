@@ -1,9 +1,9 @@
 import torch
 
-from llm4b.chat import stream
-from llm4b.chat_format import render, strip_thinking
-from llm4b.config import get_config
-from llm4b.model import MoETransformer
+from llm0b_0m.chat import stream
+from llm0b_0m.chat_format import render, strip_thinking
+from llm0b_0m.config import get_config
+from llm0b_0m.model import MoETransformer
 
 
 def test_render_think_and_nothink():

@@ -1,0 +1,18 @@
+# forced rl for the 100M tiny thinker: math only, tiny-thinker tasks (generate them first)
+post_training:
+  rl:
+    enabled: true
+    group_size: 8
+    groups_per_step: 4
+    dynamic_sampling: true
+    max_response_tokens: 384
+    lr: 1.0e-5
+    steps: 200
+    eval_every: 25
+    save_every: 25
+    dev_limit: 50
+    sources: {math: data/tiny_thinker/rl_tasks.jsonl, code: none, secure_code: none, instructions: none}
+    domains:
+      math: {weight: 1.0}
+loop_detector:
+  mode: monitor

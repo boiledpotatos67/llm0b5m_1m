@@ -6,11 +6,11 @@ import numpy as np
 import torch
 import yaml
 
-from llm4b.chat_format import render
-from llm4b.fim import fim_join, fim_split
-from llm4b.mix import Mixture, quotas
-from llm4b.prepare_mix import encode_docs, prepare_source
-from llm4b.train import lr_at
+from llm0b_0m.chat_format import render
+from llm0b_0m.fim import fim_join, fim_split
+from llm0b_0m.mix import Mixture, quotas
+from llm0b_0m.prepare_mix import encode_docs, prepare_source
+from llm0b_0m.train import lr_at
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -128,7 +128,7 @@ def test_schedules():
 
 
 def run_train(args):
-    cmd = [sys.executable, "-m", "llm4b.train", "--preset", "tiny_test", "--device", "cpu", "--seq_len", "32",
+    cmd = [sys.executable, "-m", "llm0b_0m.train", "--preset", "tiny_test", "--device", "cpu", "--seq_len", "32",
            "--micro_batch", "2", "--global_batch_tokens", "128", "--log_every", "1", "--eval_every", "3",
            "--eval_batches", "2", "--save_every", "3", "--warmup_steps", "2"] + [str(a) for a in args]
     r = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=300)

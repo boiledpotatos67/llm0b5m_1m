@@ -1,5 +1,5 @@
 """Stream a Hugging Face dataset, tokenize with the Qwen3 tokenizer, write uint32 shards.
-python -m llm4b.prepare_data --out_dir data --train_tokens 1e9
+python -m llm0b_0m.prepare_data --out_dir data --train_tokens 1e9
 """
 import argparse
 import itertools

@@ -7,12 +7,12 @@ import pytest
 import torch
 import yaml
 
-from llm4b import run_config, switches
-from llm4b.ckpt import save_pt
-from llm4b.config import get_config
-from llm4b.model import MoETransformer, count_parameters
-from llm4b.pin import pin
-from llm4b.train import build_optimizer, parse_args
+from llm0b_0m import run_config, switches
+from llm0b_0m.ckpt import save_pt
+from llm0b_0m.config import get_config
+from llm0b_0m.model import MoETransformer, count_parameters
+from llm0b_0m.pin import pin
+from llm0b_0m.train import build_optimizer, parse_args
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 base_cfg = {
@@ -78,7 +78,7 @@ def test_dense_controls_match_moe_active_compute(dense, moe):
 
 def test_dense_control_exports_to_qwen3(tmp_path):
     pytest.importorskip("transformers")
-    from llm4b.export_hf import check_parity, export
+    from llm0b_0m.export_hf import check_parity, export
     torch.manual_seed(0)
     m = MoETransformer(get_config("tiny_test", dense_layers=[0, 1, 2])).eval()
     export(m, str(tmp_path), dtype="float32")
@@ -123,7 +123,7 @@ def test_pinned_checkpoint_survives_pruning(tmp_path):
 
 
 def test_bench_runs_on_cpu():
-    r = subprocess.run([sys.executable, "-m", "llm4b.bench", "--preset", "tiny_test", "--seq_len", "32",
+    r = subprocess.run([sys.executable, "-m", "llm0b_0m.bench", "--preset", "tiny_test", "--seq_len", "32",
                         "--micro_batch", "2", "--iters", "1", "--device", "cpu"],
                        cwd=root, capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stderr[-3000:]
@@ -142,7 +142,7 @@ def test_train_from_yaml_config(tmp_path):
             "post_training": {"rl": {"enabled": True}}}
     p = tmp_path / "run.yaml"
     p.write_text(yaml.safe_dump(spec))
-    r = subprocess.run([sys.executable, "-m", "llm4b.train", "--config", str(p), "--device", "cpu"],
+    r = subprocess.run([sys.executable, "-m", "llm0b_0m.train", "--config", str(p), "--device", "cpu"],
                        cwd=root, capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
     assert "step 5/6" in r.stdout

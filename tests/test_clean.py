@@ -5,11 +5,11 @@ from collections import Counter
 import numpy as np
 import yaml
 
-from llm4b.clean import Cleaner, code_quality, gopher_quality, gopher_repetition, merge_clean, scrub_pii
-from llm4b.decontam import Decontaminator
-from llm4b.dedup import MinHashDedup
-from llm4b.prepare_mix import prepare_source
-from llm4b.takedown import takedown
+from llm0b_0m.clean import Cleaner, code_quality, gopher_quality, gopher_repetition, merge_clean, scrub_pii
+from llm0b_0m.decontam import Decontaminator
+from llm0b_0m.dedup import MinHashDedup
+from llm0b_0m.prepare_mix import prepare_source
+from llm0b_0m.takedown import takedown
 
 good = ("Rivers shape the land over long periods of time. Water carries sand and small stones downstream, and the "
         "banks slowly change their form. Farmers have always settled near rivers because the soil is rich and the "
