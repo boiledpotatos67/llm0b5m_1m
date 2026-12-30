@@ -547,3 +547,8 @@ bash update_stepN.sh && pytest -q
 git add -A && git commit -m "message" && git push
 ```
 On Colab, pick up changes with Cell 2, but never while a training cell is running. The project memory for handing over to a new chat is `docs/llm_training_project_memory.jsonl`.
+
+## 14b. Combined chat + thinking run (Kaggle, about 5 hours)
+Base model -> SFT on `data/think_mix.jsonl` (tiny thinker + GSM8K traces) and `data/chat_mix.jsonl` (smoltalk everyday-conversations x3, smol-magpie-ultra cut to 2,500 chars, 20k direct answers) at `--think_ratio 0.5` -> distillation from Qwen3-1.7B (skipped if it fails) -> RL with `configs/micro_thinker.yaml`.
+Exports land in `thinker/exports/sft` and `thinker/exports/final`.
+Chat on the Mac from the repo folder: `python -m llm0b_0m.chat_hf --model <export dir>` (`/think`, `/chat`, `/reset`). Fixed before/after test: add `--samples`.
