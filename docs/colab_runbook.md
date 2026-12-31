@@ -552,3 +552,5 @@ On Colab, pick up changes with Cell 2, but never while a training cell is runnin
 Base model -> SFT on `data/think_mix.jsonl` (tiny thinker + GSM8K traces) and `data/chat_mix.jsonl` (smoltalk everyday-conversations x3, smol-magpie-ultra cut to 2,500 chars, 20k direct answers) at `--think_ratio 0.5` -> distillation from Qwen3-1.7B (skipped if it fails) -> RL with `configs/micro_thinker.yaml`.
 Exports land in `thinker/exports/sft` and `thinker/exports/final`.
 Chat on the Mac from the repo folder: `python -m llm0b_0m.chat_hf --model <export dir>` (`/think`, `/chat`, `/reset`). Fixed before/after test: add `--samples`.
+
+**Update 2026-12-31:** `chat_mix`, `natural_trace` and the chat_hf heuristics (auto mode, appended instruction, answer cleanup) were removed. Their runs are recorded in the project memory. The next version uses one planned SFT mix, teacher traces with rejection sampling, DPO and RL on harder problems.

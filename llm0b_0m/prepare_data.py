@@ -78,6 +78,8 @@ def main():
         rate = (n_val + n_train) / max(time.time() - t0, 1e-9)
         print(f"\rdocs {n_docs:,}  val {n_val / 1e6:.1f}M  train {n_train / 1e9:.3f}B tokens "
               f"({rate / 1e6:.2f}M tok/s)", end="", flush=True)
+    # close the streaming reader so its open downloads shut down and the process can exit
+    docs.close()
     val.flush()
     train.flush()
     print()
