@@ -30,6 +30,17 @@ def evaluate(model, tok, tasks, think, max_new_tokens=512, device="cpu", amp=Non
     return summarize(rows)
 
 
+def evaluate_hf(tok, m, tasks, think, max_new_tokens=512, temperature=0.0, batch_size=64, detector=None):
+    # same metrics as evaluate, generated in batches from a hugging face export
+    from .hf_gen import generate
+    det, rows = detector or LoopDetector(), []
+    outs = generate(tok, m, [t["prompt"] for t in tasks], 1, think, max_new_tokens, temperature, 1.0, 0, batch_size)
+    for t, ((text, n, stopped),) in zip(tasks, outs):
+        rows.append({"steps": t.get("steps"), "correct": verify(t, text)["correct"], "loop": det.check(text)["loop"],
+                     "tokens": n, "stopped": stopped})
+    return summarize(rows)
+
+
 def compare(model, tok, tasks, modes=("think", "nothink"), **kw):
     return {m: evaluate(model, tok, tasks, m == "think", **kw) for m in modes}
 
@@ -67,17 +78,26 @@ def main():
     ap.add_argument("--mode", default="both", choices=["both", "think", "nothink"])
     ap.add_argument("--tokenizer", default=None)
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--hf", action="store_true", help="--ckpt is a hugging face export; generate in batches")
+    ap.add_argument("--batch_size", type=int, default=64)
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
-    from .post_io import load_policy, read_extra
-    from .rollout import load_tokenizer, make_amp, pick_device
+    from .rollout import pick_device
     dev = pick_device(a.device)
-    model, _ = load_policy(a.ckpt, dev)
-    tok = load_tokenizer(a.tokenizer or read_extra(a.ckpt).get("tokenizer", "Qwen/Qwen3-0.6B-Base"))
-    amp, _ = make_amp(dev)
     modes = ("think", "nothink") if a.mode == "both" else (a.mode,)
-    res = compare(model, tok, load_eval_tasks(a.tasks, a.limit), modes, max_new_tokens=a.max_new_tokens, device=dev,
-                  amp=amp, temperature=a.temperature)
+    tasks = load_eval_tasks(a.tasks, a.limit)
+    if a.hf:
+        from .hf_gen import load_hf
+        tok, m = load_hf(a.ckpt, dev)
+        res = {md: evaluate_hf(tok, m, tasks, md == "think", a.max_new_tokens, a.temperature, a.batch_size) for md in modes}
+    else:
+        from .post_io import load_policy, read_extra
+        from .rollout import load_tokenizer, make_amp
+        model, _ = load_policy(a.ckpt, dev)
+        tok = load_tokenizer(a.tokenizer or read_extra(a.ckpt).get("tokenizer", "Qwen/Qwen3-0.6B-Base"))
+        amp, _ = make_amp(dev)
+        res = compare(model, tok, tasks, modes, max_new_tokens=a.max_new_tokens, device=dev, amp=amp,
+                      temperature=a.temperature)
     print(report(res))
     if a.out:
         with open(a.out, "w") as f:
