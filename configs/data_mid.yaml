@@ -1,0 +1,27 @@
+# mid-training mix: 40% conversation, 30% math, 30% fineweb-edu from a file the 1b pretraining never read
+tokenizer: Qwen/Qwen3-0.6B-Base
+data_root: /kaggle/working/data_mid
+val_tokens: 2000000
+shard_tokens: 100000000
+clean:
+  minhash: {num_perm: 112, bands: 14, ngram: 5}
+  pii: true
+  decontam: {sets: configs/decontam.yaml}
+sources:
+  chat:
+    - {dataset: HuggingFaceTB/smol-smoltalk, format: chat, field: messages, tokens: 160000000, shuffle: true,
+       license: apache-2.0, clean: {repetition: true}}
+    - {dataset: HuggingFaceH4/ultrachat_200k, split: train_sft, format: chat, field: messages, tokens: 120000000,
+       shuffle: true, license: mit, clean: {repetition: true}}
+    - {dataset: HuggingFaceTB/smoltalk, config: everyday-conversations, format: chat, field: messages,
+       tokens: 1000000, license: apache-2.0}
+  math:
+    - {dataset: meta-math/MetaMathQA, format: qa, prompt_field: query, answer_field: response,
+       where: {type: [GSM_AnsAug, GSM_Rephrased, GSM_SV, GSM_FOBAR]}, tokens: 70000000, shuffle: true, license: mit}
+    - {dataset: microsoft/orca-math-word-problems-200k, format: qa, prompt_field: question, answer_field: answer,
+       tokens: 70000000, shuffle: true, license: mit}
+  web:
+    - {dataset: HuggingFaceFW/fineweb-edu, files: [sample/10BT/005_00000.parquet], field: text, tokens: 220000000,
+       license: odc-by, clean: {gopher: true, repetition: true}}
+stages:
+  - {name: mid, until: 1.0, weights: {chat: 0.40, math: 0.30, web: 0.30}}

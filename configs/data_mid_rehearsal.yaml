@@ -1,0 +1,20 @@
+# tiny local version of data_mid.yaml for the mac rehearsal (fixtures written by scripts/rehearse_mid.sh)
+tokenizer: Qwen/Qwen3-0.6B-Base
+data_root: /tmp/rehearse_mid/data
+val_tokens: 20000
+shard_tokens: 100000000
+clean:
+  minhash: {num_perm: 112, bands: 14, ngram: 5}
+  pii: true
+  decontam: {sets: configs/decontam_rehearsal.yaml}
+sources:
+  chat:
+    - {path: /tmp/rehearse_mid/fixtures/chat.jsonl, format: chat, field: messages, tokens: 150000,
+       clean: {repetition: true}}
+  math:
+    - {path: /tmp/rehearse_mid/fixtures/math.parquet, format: qa, prompt_field: query, answer_field: response,
+       where: {type: [GSM_AnsAug]}, tokens: 100000}
+  web:
+    - {path: /tmp/rehearse_mid/fixtures/web.parquet, field: text, tokens: 100000, clean: {gopher: true, repetition: true}}
+stages:
+  - {name: mid, until: 1.0, weights: {chat: 0.40, math: 0.30, web: 0.30}}

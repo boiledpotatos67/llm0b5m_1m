@@ -2,7 +2,6 @@ import argparse
 import glob
 import json
 import os
-import sys
 import time
 
 import numpy as np
@@ -34,22 +33,82 @@ class Writer:
         self.buf, self.n = [], 0
 
 
-def doc_iter(entry, seed):
+def chat_text(messages):
+    # the exact text sft trains on: earlier turns as history, the last reply after the generation prompt
+    if not messages:
+        return None
+    msgs = [{"role": m["role"], "content": m["content"]} for m in messages]
+    last = msgs[-1]
+    if last["role"] != "assistant":
+        return render(msgs, add_generation_prompt=False)
+    c = last["content"]
+    if "</think>" in c:
+        thinking, answer = c.split("</think>", 1)
+        thinking, answer = thinking.split("<think>", 1)[-1].strip(), answer.strip()
+    else:
+        thinking, answer = None, c.strip()
+    if not answer:
+        return None
+    body = f"<think>\n{thinking}\n</think>\n\n{answer}" if thinking else answer
+    return render(msgs[:-1], think=bool(thinking)) + body + "<|im_end|>\n"
+
+
+def entry_columns(entry):
+    cols = [entry.get("field", "text"), entry.get("prompt_field"), entry.get("answer_field")]
+    return [c for c in dict.fromkeys(cols + list((entry.get("where") or {}).keys())) if c]
+
+
+def parquet_rows(path, cols):
+    import pyarrow.parquet as pq
+    with pq.ParquetFile(path) as f:
+        use = [c for c in cols if c in set(f.schema_arrow.names)]
+        for b in f.iter_batches(batch_size=1024, columns=use):
+            yield from b.to_pylist()
+
+
+def rows_of(entry, seed):
+    # rows from local files, chosen hub parquet files read natively, or a whole hub split loaded (never streamed)
+    cols = entry_columns(entry)
+    if entry.get("path"):
+        files = sorted(glob.glob(entry["path"]))
+        if not files:
+            raise FileNotFoundError(f"no files match {entry['path']}")
+        for f in files:
+            if f.endswith(".jsonl"):
+                with open(f) as fh:
+                    yield from (json.loads(l) for l in fh if l.strip())
+            else:
+                yield from parquet_rows(f, cols)
+        return
+    if entry.get("files"):
+        from .prepare_data import fetch
+        for name in entry["files"]:
+            yield from parquet_rows(fetch(f"hf://datasets/{entry['dataset']}/{name}"), cols)
+        return
     from datasets import load_dataset
-    kw = {"split": entry.get("split", "train"), "streaming": True}
+    kw = {"split": entry.get("split", "train")}
     for key in ("data_dir", "data_files"):
         if entry.get(key):
             kw[key] = entry[key]
     ds = load_dataset(entry["dataset"], entry.get("config"), **kw)
-    if entry.get("shuffle_buffer"):
-        ds = ds.shuffle(seed=seed, buffer_size=num(entry["shuffle_buffer"]))
-    field, where = entry.get("field", "text"), entry.get("where") or {}
-    for row in ds:
+    ds = ds.select_columns([c for c in cols if c in ds.column_names])
+    if entry.get("shuffle"):
+        ds = ds.shuffle(seed=seed)
+    yield from ds
+
+
+def doc_iter(entry, seed):
+    field, where, fmt = entry.get("field", "text"), entry.get("where") or {}, entry.get("format")
+    for row in rows_of(entry, seed):
         if any(row.get(k) not in (v if isinstance(v, list) else [v]) for k, v in where.items()):
             continue
-        value = row.get(field)
-        if value and entry.get("format") == "chat":
-            value = render(value, add_generation_prompt=False, keep_thinking=True)
+        if fmt == "qa":
+            q, a = row.get(entry["prompt_field"]), row.get(entry["answer_field"])
+            value = chat_text([{"role": "user", "content": q}, {"role": "assistant", "content": a}]) if q and a else None
+        elif fmt == "chat":
+            value = chat_text(row.get(field)) if row.get(field) else None
+        else:
+            value = row.get(field)
         if value:
             yield value
 
@@ -126,6 +185,7 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
     val, train = Writer(out, "val", shard_tokens), Writer(out, "train", shard_tokens)
     need_val, stats, dedup = num(val_tokens), [], None
     for ei, entry in enumerate(entries):
+        src = entry.get("dataset") or entry.get("path")
         ccfg = merge_clean(clean_defaults, entry.get("clean"))
         if ccfg.get("minhash") and dedup is None:
             mh = ccfg["minhash"]
@@ -165,11 +225,12 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
         if buf and got < budget:
             take(buf)
         if got < budget:
-            print(f"warning: {entry['dataset']} ran out at {got:,} of {budget:,} tokens", flush=True)
-        stats.append({"dataset": entry["dataset"], "url": f"https://huggingface.co/datasets/{entry['dataset']}",
-                      "revision": revision_of(entry["dataset"]) if docs_fn is doc_iter else None,
+            print(f"warning: {src} ran out at {got:,} of {budget:,} tokens", flush=True)
+        hub = bool(entry.get("dataset"))
+        stats.append({"dataset": src, "url": f"https://huggingface.co/datasets/{src}" if hub else src,
+                      "revision": revision_of(src) if hub and docs_fn is doc_iter else None,
                       "downloaded": time.strftime("%Y-%m-%d"), "config": entry.get("config"),
-                      "data_dir": entry.get("data_dir"), "field": entry.get("field", "text"),
+                      "data_dir": entry.get("data_dir"), "files": entry.get("files"), "field": entry.get("field", "text"),
                       "format": entry.get("format", "text"), "fim_rate": fim_rate, "min_doc_tokens": min_len,
                       "budget": budget, "train_tokens": got, "docs": docs,
                       "license": entry.get("license", "unrecorded"),
@@ -238,8 +299,6 @@ def main():
             json.dump(manifest, f, indent=2)
         print(f"{n}: train {manifest[n]['train_tokens']:,} val {manifest[n]['val_tokens']:,} tokens", flush=True)
     print(f"manifest written to {path}", flush=True)
-    sys.stdout.flush()
-    os._exit(0)
 
 
 if __name__ == "__main__":

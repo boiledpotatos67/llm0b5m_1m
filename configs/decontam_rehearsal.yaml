@@ -1,0 +1,4 @@
+# decontamination for the mac rehearsal: gsm8k test only (already cached)
+ngram: 13
+sets:
+  - {name: gsm8k, dataset: openai/gsm8k, config: main, split: test, fields: [question, answer]}
