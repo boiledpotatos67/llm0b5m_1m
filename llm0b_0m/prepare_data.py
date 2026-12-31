@@ -31,6 +31,39 @@ class ShardWriter:
         self.parts, self.n = [], 0
 
 
+def hub_path(url):
+    # splits hf://datasets/<org>/<name>[@<revision>]/<file> into its parts; None for local paths
+    import re
+    from urllib.parse import unquote
+    m = re.match(r"hf://datasets/([^/@]+/[^/@]+)(?:@([^/]+))?/(.+)", url)
+    return tuple(unquote(g) if g else g for g in m.groups()) if m else None
+
+
+def source_files(dataset, name, split):
+    # parquet files behind a hub dataset config, in published order
+    from datasets import load_dataset_builder
+    return [str(f) for f in load_dataset_builder(dataset, name).config.data_files[split]]
+
+
+def fetch(url, cache_dir=None):
+    # downloads one hub file into the local hf cache (resumable, reused on reruns)
+    parts = hub_path(url)
+    if parts is None:
+        return url
+    from huggingface_hub import hf_hub_download
+    repo, rev, path = parts
+    return hf_hub_download(repo_id=repo, filename=path, repo_type="dataset", revision=rev, cache_dir=cache_dir)
+
+
+def documents(files, field, cache_dir=None):
+    # yields texts in order; pyarrow reads local files natively so its threads never call into python
+    import pyarrow.parquet as pq
+    for u in files:
+        with pq.ParquetFile(fetch(u, cache_dir)) as f:
+            for b in f.iter_batches(batch_size=1024, columns=[field]):
+                yield from b.column(0).to_pylist()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
@@ -43,9 +76,9 @@ def main():
     ap.add_argument("--val_tokens", type=float, default=5e6)
     ap.add_argument("--shard_tokens", type=float, default=1e8)
     ap.add_argument("--batch_docs", type=int, default=1000)
+    ap.add_argument("--cache_dir", default=None)
     args = ap.parse_args()
 
-    from datasets import load_dataset
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer)
@@ -55,14 +88,14 @@ def main():
         raise SystemExit("tokenizer has no <|endoftext|> token")
 
     os.makedirs(args.out_dir, exist_ok=True)
-    docs = iter(load_dataset(args.dataset, name=args.name, split=args.split, streaming=True))
+    docs = documents(source_files(args.dataset, args.name, args.split), args.text_field, args.cache_dir)
     val = ShardWriter(args.out_dir, "val", float("inf"))
     train = ShardWriter(args.out_dir, "train", int(args.shard_tokens))
     val_target, train_target = int(args.val_tokens), int(args.train_tokens)
     n_val = n_train = n_docs = 0
     t0 = time.time()
     while n_train < train_target:
-        texts = [d[args.text_field] for d in itertools.islice(docs, args.batch_docs)]
+        texts = list(itertools.islice(docs, args.batch_docs))
         if not texts:
             print("\ndataset exhausted before reaching --train_tokens")
             break
@@ -78,7 +111,7 @@ def main():
         rate = (n_val + n_train) / max(time.time() - t0, 1e-9)
         print(f"\rdocs {n_docs:,}  val {n_val / 1e6:.1f}M  train {n_train / 1e9:.3f}B tokens "
               f"({rate / 1e6:.2f}M tok/s)", end="", flush=True)
-    # close the streaming reader so its open downloads shut down and the process can exit
+    # close the reader so the open parquet file is released
     docs.close()
     val.flush()
     train.flush()
