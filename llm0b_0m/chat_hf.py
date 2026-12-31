@@ -1,8 +1,10 @@
-import argparse
+import argparse, re
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from llm0b_0m.sft import render
 
+# think-mode prompts were always trained with this instruction
+suffix = "\n\nPlease reason step by step, and put your final answer within \\boxed{}."
 chat_samples = [
     "hi",
     "How are you today?",
@@ -12,16 +14,21 @@ chat_samples = [
 ]
 think_samples = [
     "Ali has 4 apples. Sara has 3 more apples than Ali. Tom has twice as many apples as Sara. How many apples does Tom have?",
-    "A shop sells pens for 3 dollars each. Riya buys 5 pens and pays with a 20 dollar note. How much change does she get?",
+    "Mia has 20 books. Ken has half as many books as Mia. Leo has 6 more books than Ken. How many books does Leo have?",
+    "What is 7 + 5?",
 ]
 
 
-def load(path):
-    tok = AutoTokenizer.from_pretrained(path)
+def load(path, tokenizer=None):
+    tok = AutoTokenizer.from_pretrained(tokenizer or path)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model = AutoModelForCausalLM.from_pretrained(path).float().to(dev).eval()
     stops = [tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]
     return tok, model, stops
+
+
+def ask(u, think):
+    return u + suffix if think and "boxed" not in u else u
 
 
 def reply(tok, model, stops, messages, think, temperature=0.7, max_new_tokens=384):
@@ -50,42 +57,49 @@ def samples(tok, model, stops):
         print(f"\n[chat] you> {p}\nmodel> {r}")
     for p in think_samples:
         for think in (True, False):
-            r = reply(tok, model, stops, [{"role": "user", "content": p}], think, temperature=0)
+            r = reply(tok, model, stops, [{"role": "user", "content": ask(p, think)}], think, temperature=0)
             print(f"\n[{'think' if think else 'nothink'}] you> {p}\nmodel> {r}")
 
 
-def interactive(tok, model, stops, think):
+def interactive(tok, model, stops, mode):
     msgs = []
-    print("commands: /think  /chat  /reset   (empty line quits)")
+    print("modes: /auto (numbers -> think, default)  /think  /chat   /reset clears   empty line quits")
     while True:
-        u = input(f"\nyou [{'think' if think else 'chat'}]> ").strip()
+        u = input(f"\nyou [{mode}]> ").strip()
         if not u:
             break
-        if u in ("/think", "/chat"):
-            think = u == "/think"
-            print("mode:", "think" if think else "chat")
+        if u in ("/auto", "/think", "/chat"):
+            mode, msgs = u[1:], []
+            print("mode:", mode, "(conversation cleared)")
             continue
         if u == "/reset":
             msgs = []
             print("(cleared)")
             continue
-        msgs.append({"role": "user", "content": u})
-        r = reply(tok, model, stops, history(msgs), think, temperature=0 if think else 0.7)
-        print("model>", r)
-        msgs.append({"role": "assistant", "content": r.split("</think>")[-1].strip()})
+        think = mode == "think" or (mode == "auto" and re.search(r"\d", u) is not None)
+        if think:
+            # word problems are answered on their own, kept out of chat history
+            r = reply(tok, model, stops, [{"role": "user", "content": ask(u, True)}], True, temperature=0)
+            print("model (think)>", r)
+        else:
+            msgs.append({"role": "user", "content": u})
+            r = reply(tok, model, stops, history(msgs), False, temperature=0.7)
+            print("model (chat)>", r)
+            msgs.append({"role": "assistant", "content": r})
 
 
 def main():
     ap = argparse.ArgumentParser(description="chat with an exported hf model in our chat format")
     ap.add_argument("--model", required=True)
+    ap.add_argument("--tokenizer", default=None)
     ap.add_argument("--samples", action="store_true")
-    ap.add_argument("--think", action="store_true")
+    ap.add_argument("--mode", choices=["auto", "think", "chat"], default="auto")
     a = ap.parse_args()
-    tok, model, stops = load(a.model)
+    tok, model, stops = load(a.model, a.tokenizer)
     if a.samples:
         samples(tok, model, stops)
     else:
-        interactive(tok, model, stops, a.think)
+        interactive(tok, model, stops, a.mode)
 
 
 if __name__ == "__main__":
