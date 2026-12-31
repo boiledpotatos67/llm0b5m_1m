@@ -17,7 +17,9 @@ def load_hf(name, device, dtype=None):
     tok.padding_side = "left"
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
-    m = AutoModelForCausalLM.from_pretrained(name, torch_dtype=dtype or pick_dtype(device)).to(device).eval()
+    m = AutoModelForCausalLM.from_pretrained(name, dtype=dtype or pick_dtype(device)).to(device).eval()
+    attn = getattr(m.config, "_attn_implementation", "?")
+    print(f"loaded {name}: dtype {next(m.parameters()).dtype}, attention {attn}, device {device}", flush=True)
     return tok, m
 
 
@@ -28,10 +30,11 @@ def stop_ids(tok):
 
 @torch.no_grad()
 def generate(tok, m, prompts, n=1, think=True, max_new_tokens=512, temperature=0.0, top_p=1.0, top_k=0, batch_size=64):
-    # per prompt, n (text, tokens incl. stop, stopped) tuples; prompts are single user turns
+    # per prompt, n (text, tokens incl. stop, stopped) tuples; a prompt is a user string or a message list
     stops = stop_ids(tok)
     stop_set = set(stops)
-    texts = [render([{"role": "user", "content": p}], think=think) for p in prompts]
+    msgs = [p if isinstance(p, list) else [{"role": "user", "content": p}] for p in prompts]
+    texts = [render(ms, think=think) for ms in msgs]
     order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
     per, out = max(1, batch_size // n), [None] * len(texts)
     limit = getattr(m.config, "max_position_embeddings", None)

@@ -37,6 +37,13 @@ def test_n_samples_per_prompt_and_stop_flags():
     assert stop_ids(tok)
 
 
+def test_generate_accepts_message_lists():
+    tok, m = tiny()
+    a = generate(tok, m, ["hello"], 1, think=False, max_new_tokens=6)
+    b = generate(tok, m, [[{"role": "user", "content": "hello"}]], 1, think=False, max_new_tokens=6)
+    assert a == b
+
+
 def test_teacher_traces_batched_matches_single():
     tasks = [{"prompt": f"q{i}", "kind": "math", "answer": str(i)} for i in range(5)]
     text = lambda i, ok: f"<think>\nstep one\n</think>\n\nThe answer is \\boxed{{{i if ok else i + 1}}}."

@@ -1,0 +1,15 @@
+# stage 2 sft mixture: about 70% conversation and 30% tasks, by examples
+# count is examples (a count above a source's size repeats it); epochs is full passes over a source
+conversation:
+  - {spec: "HuggingFaceTB/smoltalk:everyday-conversations", count: 6000}
+  - {spec: "HuggingFaceTB/smoltalk:systemchats-30k", count: 30000}
+  - {spec: "HuggingFaceTB/smoltalk:smol-magpie-ultra", count: 174000}
+tasks:
+  - {spec: think_traces, epochs: 4, think: true}
+  - {spec: nothink_traces, epochs: 2}
+  - {spec: "HuggingFaceTB/smoltalk:metamathqa-50k", count: 20000}
+  - {spec: "HuggingFaceTB/smoltalk:smol-constraints", count: 15000}
+  - {spec: "HuggingFaceTB/smoltalk:smol-rewrite", count: 10000}
+  - {spec: "HuggingFaceTB/smoltalk:smol-summarize", count: 10000}
+  - {spec: "HuggingFaceTB/smoltalk:self-oss-instruct", count: 10000}
+  - {spec: "HuggingFaceTB/smoltalk:openhermes-100k", count: 10000}

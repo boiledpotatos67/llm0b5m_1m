@@ -21,6 +21,13 @@ def gsm8k_rows(rows):
                "answer": f"The answer is \\boxed{{{ans}}}.", "gold": ans}
 
 
+def nothink_rows(rows):
+    # the same problems with thinking off: the plain question and the teacher's final answer section
+    for r in rows:
+        yield {"prompt": r["prompt"].replace(math_suffix, "").strip(), "answer": r["answer"],
+               "source": "teacher_nothink"}
+
+
 def write_jsonl(path, rows):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     n = 0
@@ -40,14 +47,17 @@ def mix(paths, out, seed=0):
     return len(lines)
 
 
-def judge(t, texts, keep, max_think_words, det, stats, rows):
-    # rejection sampling for one task: correct, loop-free and within budget, up to keep traces
+def judge(t, outs, keep, max_think_words, det, stats, rows):
+    # rejection sampling for one task: finished, correct, loop-free and within budget, up to keep traces
     kept = 0
-    for text in texts:
+    for o in outs:
         if kept >= keep:
             break
+        text, stopped = (o, True) if isinstance(o, str) else o
         thinking, answer = split_think(text)
-        if not thinking or not answer:
+        if not stopped:
+            stats["truncated"] += 1
+        elif not thinking or not answer:
             stats["no_think_or_answer"] += 1
         elif det.check(text)["loop"]:
             stats["loop"] += 1
@@ -61,30 +71,34 @@ def judge(t, texts, keep, max_think_words, det, stats, rows):
             rows.append({"prompt": t["prompt"], "thinking": thinking, "answer": answer, "source": "teacher"})
 
 
-def teacher_traces(tasks, generate, n=4, keep=1, max_think_words=None, detector=None, batch=1, log=None):
-    # off-policy distillation data; batch > 1 means generate takes a list of prompts
+def teacher_traces(tasks, generate, n=4, keep=1, max_think_words=None, detector=None, batch=1, log=None, stop=None):
+    # off-policy distillation data; batch > 1 means generate takes a list of prompts; stop is checked between batches
     det, stats, rows = detector or LoopDetector(), Counter(), []
     if batch <= 1:
         for t in tasks:
             judge(t, generate(t["prompt"], n), keep, max_think_words, det, stats, rows)
+            stats["tasks"] += 1
         return rows, stats
     for s in range(0, len(tasks), batch):
+        if stop and stop():
+            break
         chunk = tasks[s:s + batch]
-        for t, texts in zip(chunk, generate([t["prompt"] for t in chunk], n)):
-            judge(t, texts, keep, max_think_words, det, stats, rows)
+        for t, outs in zip(chunk, generate([t["prompt"] for t in chunk], n)):
+            judge(t, outs, keep, max_think_words, det, stats, rows)
+        stats["tasks"] += len(chunk)
         if log:
-            log(min(s + batch, len(tasks)), len(tasks), stats)
+            log(stats["tasks"], len(tasks), stats)
     return rows, stats
 
 
 def hf_generator(name, device, max_new_tokens=1024, temperature=0.6, top_p=0.95, top_k=20, batch_size=64):
-    # batched teacher sampling: many prompts per generate call
+    # batched teacher sampling with thinking on; returns (text, finished) pairs
     from .hf_gen import generate, load_hf
     tok, m = load_hf(name, device)
 
     def gen(prompts, n):
         outs = generate(tok, m, prompts, n, True, max_new_tokens, temperature, top_p, top_k, batch_size)
-        return [[text for text, _, _ in o] for o in outs]
+        return [[(text, stopped) for text, _, stopped in o] for o in outs]
     return gen
 
 
@@ -101,15 +115,19 @@ def main():
     t.add_argument("--n", type=int, default=4)
     t.add_argument("--keep", type=int, default=1)
     t.add_argument("--max_new_tokens", type=int, default=1024)
-    t.add_argument("--max_think_words", type=int, default=600)
+    t.add_argument("--max_think_words", type=int, default=600, help="0 turns the word limit off")
     t.add_argument("--temperature", type=float, default=0.6)
     t.add_argument("--top_p", type=float, default=0.95)
     t.add_argument("--top_k", type=int, default=20)
     t.add_argument("--batch_prompts", type=int, default=16)
     t.add_argument("--shard", type=int, default=0)
     t.add_argument("--num_shards", type=int, default=1)
+    t.add_argument("--max_hours", type=float, default=0.0, help="stop starting new batches after this long")
     t.add_argument("--device", default="auto")
     t.add_argument("--out", required=True)
+    nt = sub.add_parser("nothink")
+    nt.add_argument("--inputs", nargs="+", required=True)
+    nt.add_argument("--out", required=True)
     m = sub.add_parser("mix")
     m.add_argument("--inputs", nargs="+", required=True)
     m.add_argument("--out", required=True)
@@ -118,6 +136,9 @@ def main():
     if a.cmd == "gsm8k":
         from datasets import load_dataset
         print("wrote", write_jsonl(a.out, gsm8k_rows(load_dataset("openai/gsm8k", "main", split=a.split))), "rows to", a.out)
+    elif a.cmd == "nothink":
+        rows = [json.loads(l) for p in a.inputs for l in open(p) if l.strip()]
+        print("wrote", write_jsonl(a.out, nothink_rows(rows)), "rows to", a.out)
     elif a.cmd == "mix":
         print("wrote", mix(a.inputs, a.out, a.seed), "rows to", a.out)
     else:
@@ -128,7 +149,9 @@ def main():
                            a.batch_prompts * a.n)
         t0 = time.time()
         log = lambda done, total, st: print(f"{done}/{total} tasks  kept {st['kept']}  {time.time() - t0:.0f}s", flush=True)
-        rows, stats = teacher_traces(tasks, gen, a.n, a.keep, a.max_think_words, batch=a.batch_prompts, log=log)
+        stop = (lambda: time.time() - t0 > a.max_hours * 3600) if a.max_hours else None
+        rows, stats = teacher_traces(tasks, gen, a.n, a.keep, a.max_think_words, batch=a.batch_prompts, log=log,
+                                     stop=stop)
         write_jsonl(a.out, rows)
         print("teacher traces:", dict(stats), "->", a.out)
 

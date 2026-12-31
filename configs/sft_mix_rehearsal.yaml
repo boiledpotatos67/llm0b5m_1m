@@ -1,0 +1,6 @@
+# tiny mixture for the mac rehearsal: same shape as sft_mix_v2.yaml with small sources and counts
+conversation:
+  - {spec: "HuggingFaceTB/smoltalk:everyday-conversations", count: 90}
+tasks:
+  - {spec: think_traces, count: 30, think: true}
+  - {spec: nothink_traces, count: 15}
