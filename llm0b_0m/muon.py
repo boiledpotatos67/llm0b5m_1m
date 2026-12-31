@@ -1,4 +1,3 @@
-import os
 import math
 
 import torch
@@ -7,7 +6,7 @@ import torch
 def zeropower(g, steps=5):
     # newton-schulz quintic iteration, approximately orthogonalizes the last two dims
     a, b, c = 3.4445, -4.7750, 2.0315
-    x = g.bfloat16() if g.is_cuda and os.environ.get("LLM0B_MUON_NS_FP32") != "1" else g.float()
+    x = g.bfloat16() if g.is_cuda else g.float()
     flip = x.size(-2) > x.size(-1)
     if flip:
         x = x.mT

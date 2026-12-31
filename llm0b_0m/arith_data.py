@@ -1,6 +1,7 @@
 import argparse, json, os, random, re
 
-suffix = "\n\nPlease reason step by step, and put your final answer within \\boxed{}."
+# standard math instruction, used in the reasoning data and in the eval prompt
+math_prompt = "\n\nPlease reason step by step, and put your final answer within \\boxed{}."
 words = {"+": "plus", "-": "minus", "*": "times", "/": "divided by"}
 kinds = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
 
@@ -66,7 +67,7 @@ def generate(n_think, n_nothink, n_eval, seed=0):
         q, steps, v, kind = make(rng)
         seen.add(q)
         if len(think) < n_think:
-            think.append({"prompt": q + suffix, "thinking": "\n".join(steps), "answer": f"The answer is \\boxed{{{v}}}.", "kind": kind})
+            think.append({"prompt": q + math_prompt, "thinking": "\n".join(steps), "answer": f"The answer is \\boxed{{{v}}}.", "kind": kind})
         else:
             nothink.append({"prompt": q, "answer": f"{' '.join(steps)} The answer is {v}.", "kind": kind})
     erng, ev = random.Random(seed + 1), []
@@ -85,7 +86,7 @@ def answer_of(text):
 
 
 def evaluate(a):
-    from llm0b_0m.chat_hf import load, reply, ask
+    from llm0b_0m.chat_hf import load, reply
     tok, model, stops = load(a.model, a.tokenizer)
     rows = [json.loads(l) for l in open(a.tasks) if l.strip()][: a.limit or None]
     res = {}
@@ -93,7 +94,7 @@ def evaluate(a):
         hit, by = 0, {}
         for i, r in enumerate(rows):
             think = mode == "think"
-            out = reply(tok, model, stops, [{"role": "user", "content": ask(r["question"], think)}], think, temperature=0, max_new_tokens=160)
+            out = reply(tok, model, stops, [{"role": "user", "content": r["question"] + (math_prompt if think else "")}], think, temperature=0, max_new_tokens=160)
             ok = answer_of(out) == r["value"]
             hit += ok
             k = by.setdefault(r["kind"], [0, 0])

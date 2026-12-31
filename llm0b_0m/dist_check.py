@@ -110,8 +110,6 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="auto")
     a = ap.parse_args()
-    if a.case == "muon":
-        os.environ["LLM0B_MUON_NS_FP32"] = "1"
     world = int(os.environ.get("WORLD_SIZE", "1"))
     d = par.setup("none" if a.case == "ep" else "fsdp", 1 if a.case == "fsdp" else world, a.device)
     os.makedirs(a.out, exist_ok=True)
