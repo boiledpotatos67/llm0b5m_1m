@@ -83,19 +83,17 @@ def train_dpo(model, ref, pairs, steps, lr=1e-6, beta=0.1, batch_size=4, grad_ac
         picked = [pairs[i] for i in order[cursor:cursor + need]]
         cursor += need
         tot = {"loss": 0.0, "acc": 0.0, "margin": 0.0}
-        for m in range(grad_accum):
-            chunk = picked[m * batch_size:(m + 1) * batch_size]
-            if not chunk:
-                continue
+        chunks = [ch for ch in (picked[m * batch_size:(m + 1) * batch_size] for m in range(grad_accum)) if ch]
+        for chunk in chunks:
             seqs, k = [a for a, _ in chunk] + [b for _, b in chunk], len(chunk)
             with torch.no_grad():
                 rl, _ = seq_logps(ref, seqs, pad_id, device, amp)
             lp, reg = seq_logps(model, seqs, pad_id, device, amp)
             loss, acc, margin = dpo_loss(lp[:k], lp[k:], rl[:k], rl[k:], beta)
-            total = (loss + reg) / grad_accum
+            total = (loss + reg) / len(chunks)
             (scaler.scale(total) if scaler else total).backward()
             for key, v in (("loss", loss), ("acc", acc), ("margin", margin)):
-                tot[key] += v.item() / grad_accum
+                tot[key] += v.item() / len(chunks)
         if scaler:
             scaler.unscale_(opt)
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0).item()

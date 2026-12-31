@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import sys
+import time
 
 import torch
 
@@ -13,18 +14,19 @@ from .post_io import copy_ckpt, load_policy, log_incident, read_extra, save_mode
 from .rewards import reward_version, shape_rewards
 from .rl_data import TaskSampler, load_tasks
 from .rollout import (Logger, autocast, chat_ids, decode, load_tokenizer, make_amp, pad_batch, pick_device, sample,
-                      stop_ids_of, token_logprobs)
+                      sample_batch, stop_ids_of, token_logprobs)
 from .run_config import load_yaml, parse_value, set_path, split_overrides
 from .verifiers import verify
 
 
 def rl_defaults():
     return {"enabled": True, "algorithm": "dapo", "clip": {"low": 0.2, "high": 0.28}, "group_size": 8,
-            "groups_per_step": 4, "dynamic_sampling": True, "max_attempts": 3, "token_level_loss": True,
-            "max_response_tokens": 1024, "temperature": 1.0, "top_p": 1.0, "think": True, "lr": 1e-6,
-            "updates_per_step": 2, "micro_batch": 2, "steps": 100, "eval_every": 20, "save_every": 20,
-            "dev_limit": 32, "eval_temperature": 0.0, "min_tests": 1, "timeout": 5.0, "max_executor_error": 0.01,
-            "premature_alert": 0.3, "loop_mode": "penalize", "loop_span": 50, "loop_repeats": 3, "task_limit": 1000,
+            "groups_per_step": 4, "rollout_tasks": 0, "dynamic_sampling": True, "max_attempts": 3,
+            "token_level_loss": True, "max_response_tokens": 1024, "temperature": 1.0, "top_p": 1.0, "think": True,
+            "lr": 1e-6, "updates_per_step": 2, "micro_batch": 2, "steps": 100, "max_hours": 0.0, "eval_every": 20,
+            "save_every": 20, "dev_limit": 32, "eval_temperature": 0.0, "min_tests": 1, "timeout": 5.0,
+            "max_executor_error": 0.01, "premature_alert": 0.3, "loop_mode": "penalize", "loop_span": 50,
+            "loop_repeats": 3, "task_limit": 1000,
             "domains": {"math": {"weight": 0.35}, "code": {"weight": 0.35}, "secure_code": {"weight": 0.15},
                         "instructions": {"weight": 0.15}},
             "sources": {"math": "gsm8k", "code": "mbpp", "secure_code": "builtin", "instructions": "builtin"},
@@ -61,10 +63,7 @@ def add_group(results, c, detector):
     return results
 
 
-def collect_group(model, tok, task, c, device, amp, detector, run=None):
-    prompt = chat_ids(tok, [{"role": "user", "content": task["prompt"]}], think=c["think"])
-    outs, done = sample(model, prompt, c["group_size"], c["max_response_tokens"], c["temperature"], c["top_p"],
-                        stop_ids_of(tok), device, amp)
+def score_group(task, prompt, outs, done, tok, c, detector, run=None):
     results = []
     for ids, d in zip(outs, done):
         text = decode(tok, ids)
@@ -73,6 +72,21 @@ def collect_group(model, tok, task, c, device, amp, detector, run=None):
                         "reason": v["reason"], "loop": detector.check(text)["loop"], "length": len(ids),
                         "executor_error": bool(v.get("executor_error"))})
     return {"task": task, "prompt": prompt, "results": add_group(results, c, detector)}
+
+
+def collect_group(model, tok, task, c, device, amp, detector, run=None):
+    prompt = chat_ids(tok, [{"role": "user", "content": task["prompt"]}], think=c["think"])
+    outs, done = sample(model, prompt, c["group_size"], c["max_response_tokens"], c["temperature"], c["top_p"],
+                        stop_ids_of(tok), device, amp)
+    return score_group(task, prompt, outs, done, tok, c, detector, run)
+
+
+def collect_groups(model, tok, tasks, c, device, amp, detector, run=None):
+    # every task's group sampled together in one left-padded batch
+    prompts = [chat_ids(tok, [{"role": "user", "content": t["prompt"]}], think=c["think"]) for t in tasks]
+    outs, dones = sample_batch(model, prompts, c["group_size"], c["max_response_tokens"], c["temperature"],
+                               c["top_p"], stop_ids_of(tok), device, amp)
+    return [score_group(t, p, o, d, tok, c, detector, run) for t, p, o, d in zip(tasks, prompts, outs, dones)]
 
 
 def policy_update(model, opt, groups, c, device, amp=None, scaler=None, pad_id=0):
@@ -135,14 +149,16 @@ def summarize(groups):
 
 
 def evaluate_dev(model, tok, dev, c, device, amp, detector, run=None):
+    # held-out tasks, greedy by default, generated in one batch
     tasks = dev[:c["dev_limit"]]
     if not tasks:
         return {"dev_acc": 0.0, "dev_loop": 0.0}
+    prompts = [chat_ids(tok, [{"role": "user", "content": t["prompt"]}], think=c["think"]) for t in tasks]
+    outs, _ = sample_batch(model, prompts, 1, c["max_response_tokens"], c["eval_temperature"], 1.0, stop_ids_of(tok),
+                           device, amp)
     ok = loops = 0
-    for t in tasks:
-        p = chat_ids(tok, [{"role": "user", "content": t["prompt"]}], think=c["think"])
-        out, _ = sample(model, p, 1, c["max_response_tokens"], c["eval_temperature"], 1.0, stop_ids_of(tok), device, amp)
-        text = decode(tok, out[0])
+    for t, o in zip(tasks, outs):
+        text = decode(tok, o[0])
         ok += verify(t, text, run=run, min_tests=c["min_tests"], timeout=c["timeout"])["correct"]
         loops += detector.check(text)["loop"]
     return {"dev_acc": ok / len(tasks), "dev_loop": loops / len(tasks)}
@@ -170,6 +186,7 @@ def run_rl(model, tok, train, dev, c, out_dir, device="cpu", amp=None, scaler=No
     best = json.load(open(score_path))["dev_acc"] if os.path.exists(score_path) else -1.0
     extra = dict(extra or {}, stage=kind, reward_version=reward_version)
     pad = tok.pad_token_id if getattr(tok, "pad_token_id", None) is not None else tok.eos_token_id
+    start, per_round = time.time(), max(c["groups_per_step"], c.get("rollout_tasks") or 0)
     for step in range(c["steps"]):
         if sw is not None:
             on, why = sw.state(kind)
@@ -179,12 +196,19 @@ def run_rl(model, tok, train, dev, c, out_dir, device="cpu", amp=None, scaler=No
                     copy_ckpt(best_path, latest_path)
                 log_incident(out_dir, f"{kind}_switched_off", step=step, why=why, reverted_to_best=reverted)
                 return {"stopped": why, "best": best}
+        if c.get("max_hours") and time.time() - start > c["max_hours"] * 3600:
+            save_model(out_dir, model, model.cfg, "latest.pt", step, extra)
+            print(f"{kind}: time limit reached after {step} steps; saved latest", flush=True)
+            return {"stopped": "max_hours", "best": best}
         groups, tried = [], []
-        while len(groups) < c["groups_per_step"] and len(tried) < c["groups_per_step"] * c["max_attempts"]:
-            g = collect_group(model, tok, sampler(), c, device, amp, det, run)
-            tried.append(g)
-            if not c["dynamic_sampling"] or any(r["adv"] != 0 for r in g["results"]):
-                groups.append(g)
+        for _ in range(c["max_attempts"]):
+            need = c["groups_per_step"] - len(groups)
+            if need <= 0:
+                break
+            batch = collect_groups(model, tok, [sampler() for _ in range(max(need, per_round))], c, device, amp, det, run)
+            tried += batch
+            useful = [g for g in batch if not c["dynamic_sampling"] or any(r["adv"] != 0 for r in g["results"])]
+            groups += useful[:need]
         s = summarize(tried)
         write_rollouts(os.path.join(out_dir, "rollouts.jsonl"), step, tried)
         if s["executor_errors"] > c["max_executor_error"]:

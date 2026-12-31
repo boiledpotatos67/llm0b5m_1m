@@ -9,7 +9,7 @@ from .model import set_activation_checkpointing
 from .post_io import load_policy, read_extra, save_model
 from .rl_data import load_tasks
 from .rollout import (Logger, autocast, chat_ids, decode, hf_logprobs, load_tokenizer, make_amp, pad_batch,
-                      pick_device, sample, stop_ids_of, token_logprobs)
+                      pick_device, sample_batch, stop_ids_of, token_logprobs)
 from .verifiers import verify_math
 
 
@@ -57,10 +57,9 @@ def ckpt_teacher(path, device, amp=None):
 
 
 def opd_step(student, teacher_fn, opt, prompts, c, device, amp=None, scaler=None, stop_ids=(), pad_id=0, sft=None):
-    device, samples = torch.device(device), []
-    for pi, p in enumerate(prompts):
-        outs, _ = sample(student, p, c["n"], c["max_new_tokens"], c["temperature"], 1.0, stop_ids, device, amp)
-        samples += [(pi, o) for o in outs if o]
+    device = torch.device(device)
+    outs, _ = sample_batch(student, prompts, c["n"], c["max_new_tokens"], c["temperature"], 1.0, stop_ids, device, amp)
+    samples = [(pi, o) for pi, group in enumerate(outs) for o in group if o]
     if not samples:
         return None, samples
     student.train()

@@ -137,3 +137,30 @@ def pad_batch(seqs, prompt_lens, pad_id=0, device="cpu"):
         x[i, :len(s) - 1] = s[:-1]
         y[i, p - 1:len(s) - 1] = s[p:]
     return x.to(device), y.to(device)
+
+
+@torch.no_grad()
+def sample_batch(model, prompts, n, max_new_tokens, temperature=1.0, top_p=1.0, stop_ids=(), device="cpu", amp=None):
+    # n samples for every prompt in one left-padded batch; returns per prompt (outputs, stopped flags)
+    was = model.training
+    model.eval()
+    rows = [list(p) for p in prompts for _ in range(n)]
+    width = max(len(x) for x in rows)
+    max_new_tokens = max(0, min(max_new_tokens, model.cfg.max_seq_len - width))
+    pad = torch.tensor([width - len(x) for x in rows], device=device)
+    inp = torch.tensor([[0] * (width - len(x)) + x for x in rows], device=device)
+    cache = [{"pad": pad} if bool(pad.any()) else {} for _ in model.layers]
+    stops, out, done = set(stop_ids), [[] for _ in rows], [False] * len(rows)
+    for _ in range(max_new_tokens):
+        with autocast(torch.device(device), amp):
+            logits, _ = model(inp, cache=cache)
+        nxt = model_mod.sample_next(logits[:, -1].float(), temperature, top_p)
+        for i, tok in enumerate(nxt[:, 0].tolist()):
+            if not done[i]:
+                out[i].append(tok)
+                done[i] = tok in stops
+        if all(done):
+            break
+        inp = nxt
+    model.train(was)
+    return [out[i * n:(i + 1) * n] for i in range(len(prompts))], [done[i * n:(i + 1) * n] for i in range(len(prompts))]

@@ -104,7 +104,15 @@ class Attention(nn.Module):
         if rep > 1:
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
-        if self.window and n > self.window:
+        pad = cache.get("pad") if cache is not None else None
+        if pad is not None:
+            # left-padded batch: pad keys are hidden; a pad query sees only itself so no row is fully masked
+            ok = band_mask(past, t, kstart, n, self.window or n + 1, x.device)
+            kpos = torch.arange(kstart, n, device=x.device)
+            diag = kpos[None, :] == torch.arange(past, n, device=x.device)[:, None]
+            ok = ok[None] & ((kpos[None, None, :] >= pad[:, None, None]) | diag[None])
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=ok[:, None])
+        elif self.window and n > self.window:
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=band_mask(past, t, kstart, n, self.window, x.device))
         elif past == 0:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)

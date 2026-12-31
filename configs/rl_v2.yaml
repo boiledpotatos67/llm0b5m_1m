@@ -1,0 +1,30 @@
+# rl after dpo: math with thinking on, gsm8k-train problems the teacher did not use, loops penalised
+# sources.math is set on the command line to the tasks file made by "trace_data unused"
+post_training:
+  rl:
+    enabled: true
+    algorithm: dapo
+    group_size: 8
+    groups_per_step: 8
+    rollout_tasks: 12
+    max_attempts: 3
+    dynamic_sampling: true
+    max_response_tokens: 1900
+    temperature: 1.0
+    top_p: 1.0
+    think: true
+    lr: 2.0e-6
+    updates_per_step: 2
+    micro_batch: 8
+    steps: 400
+    max_hours: 0
+    eval_every: 20
+    save_every: 20
+    dev_limit: 64
+    task_limit: 8000
+    loop_mode: penalize
+    sources: {math: rl_tasks.jsonl, code: none, secure_code: none, instructions: none}
+    domains:
+      math: {weight: 1.0}
+loop_detector:
+  mode: penalize

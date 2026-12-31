@@ -28,6 +28,12 @@ def nothink_rows(rows):
                "source": "teacher_nothink"}
 
 
+def unused_tasks(tasks, traces):
+    # tasks with no teacher trace, so rl practises problems the model was not taught
+    seen = {r["prompt"] for r in traces}
+    return [t for t in tasks if t["prompt"] not in seen]
+
+
 def write_jsonl(path, rows):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     n = 0
@@ -128,6 +134,10 @@ def main():
     nt = sub.add_parser("nothink")
     nt.add_argument("--inputs", nargs="+", required=True)
     nt.add_argument("--out", required=True)
+    un = sub.add_parser("unused")
+    un.add_argument("--traces", nargs="+", required=True)
+    un.add_argument("--limit", type=int, default=8000)
+    un.add_argument("--out", required=True)
     m = sub.add_parser("mix")
     m.add_argument("--inputs", nargs="+", required=True)
     m.add_argument("--out", required=True)
@@ -139,6 +149,9 @@ def main():
     elif a.cmd == "nothink":
         rows = [json.loads(l) for p in a.inputs for l in open(p) if l.strip()]
         print("wrote", write_jsonl(a.out, nothink_rows(rows)), "rows to", a.out)
+    elif a.cmd == "unused":
+        traces = [json.loads(l) for p in a.traces for l in open(p) if l.strip()]
+        print("wrote", write_jsonl(a.out, unused_tasks(gsm8k_tasks("train", a.limit), traces)), "rl tasks to", a.out)
     elif a.cmd == "mix":
         print("wrote", mix(a.inputs, a.out, a.seed), "rows to", a.out)
     else:
