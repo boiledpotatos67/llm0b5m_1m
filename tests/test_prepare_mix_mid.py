@@ -1,6 +1,7 @@
-# Tests for mid-training data: sft-consistent chat text, qa rows with filters, local files, shard writing.
+# Tests for mid-training data: sft-consistent chat text, filters on message text, pii inside messages, qa rows, shards.
 import json
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from transformers import AutoTokenizer
@@ -12,6 +13,20 @@ tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B-Base")
 msgs = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello! How can I help?"},
         {"role": "user", "content": "Tell me a joke."},
         {"role": "assistant", "content": "Why did the chicken cross the road?"}]
+
+
+def shard_text(path):
+    files = sorted(path.glob("*.bin"))
+    return tok.decode(np.concatenate([np.fromfile(f, dtype=np.uint32) for f in files]).tolist())
+
+
+def everyday(i):
+    return [{"role": "user", "content": f"Hi! I want to start running, maybe {i + 2} km a week."},
+            {"role": "assistant", "content": f"That's a good goal. Spread the {i + 2} km over three easy days."},
+            {"role": "user", "content": "Should I buy special shoes first?"},
+            {"role": "assistant", "content": "Comfortable running shoes help your knees, but they don't need to be expensive."},
+            {"role": "user", "content": "Thanks! Any tip for staying motivated?"},
+            {"role": "assistant", "content": "Write each run in a notebook and celebrate small streaks."}]
 
 
 def test_chat_text_is_what_sft_trains_on():
@@ -34,6 +49,8 @@ def test_local_qa_parquet_with_filter(tmp_path):
              "where": {"type": ["GSM_AnsAug", "GSM_SV"]}}
     docs = list(doc_iter(entry, 0))
     assert len(docs) == 2 and "q1" in docs[0] and "a3" in docs[1] and "q2" not in "".join(docs)
+    convs = list(doc_iter(entry, 0, messages=True))
+    assert convs[0] == [{"role": "user", "content": "q1"}, {"role": "assistant", "content": "a1"}]
 
 
 def test_prepare_source_from_local_files(tmp_path):
@@ -42,3 +59,23 @@ def test_prepare_source_from_local_files(tmp_path):
     meta = prepare_source("chat", [{"path": str(c), "format": "chat", "field": "messages", "tokens": 500}],
                           tok, str(tmp_path / "data"), 100, 1e6, seed=0)
     assert meta["train_tokens"] >= 500 and meta["val_tokens"] >= 100 and meta["entries"][0]["dataset"] == str(c)
+
+
+def test_filters_judge_what_was_said_not_the_template(tmp_path):
+    c = tmp_path / "chat.jsonl"
+    c.write_text("".join(json.dumps({"messages": everyday(i)}) + "\n" for i in range(30)))
+    meta = prepare_source("chat", [{"path": str(c), "format": "chat", "field": "messages", "tokens": 10**6,
+                                    "clean": {"repetition": True}}], tok, str(tmp_path / "data"), 0, 1e6, seed=0)
+    assert meta["entries"][0]["docs"] == 30 and meta["entries"][0]["clean"]["stats"]["kept"] == 30
+
+
+def test_pii_replaced_inside_messages_with_template_intact(tmp_path):
+    c = tmp_path / "chat.jsonl"
+    convo = [{"role": "user", "content": "Please send my notes to piyush.k1987@gmail.com tonight."},
+             {"role": "assistant", "content": "I can't send email, but paste the notes here and I'll tidy them up."}]
+    c.write_text(json.dumps({"messages": convo}) + "\n")
+    prepare_source("chat", [{"path": str(c), "format": "chat", "field": "messages", "tokens": 10,
+                             "clean": {"pii": True}}], tok, str(tmp_path / "data"), 0, 1e6, seed=0)
+    text = shard_text(tmp_path / "data" / "chat")
+    assert "piyush.k1987@gmail.com" not in text and "Please send my notes to" in text
+    assert "<|im_start|>assistant\n<think>\n\n</think>\n\nI can't send email" in text

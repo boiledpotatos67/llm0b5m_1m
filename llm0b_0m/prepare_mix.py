@@ -53,6 +53,11 @@ def chat_text(messages):
     return render(msgs[:-1], think=bool(thinking)) + body + "<|im_end|>\n"
 
 
+def plain_text(msgs):
+    # what was said, without template markup: the quality filters judge this
+    return "\n\n".join(m["content"] for m in msgs)
+
+
 def entry_columns(entry):
     cols = [entry.get("field", "text"), entry.get("prompt_field"), entry.get("answer_field")]
     return [c for c in dict.fromkeys(cols + list((entry.get("where") or {}).keys())) if c]
@@ -97,20 +102,51 @@ def rows_of(entry, seed):
     yield from ds
 
 
-def doc_iter(entry, seed):
+def doc_iter(entry, seed, messages=False):
+    # text rows, or for chat and qa sources the conversation (rendered unless messages=True)
     field, where, fmt = entry.get("field", "text"), entry.get("where") or {}, entry.get("format")
     for row in rows_of(entry, seed):
         if any(row.get(k) not in (v if isinstance(v, list) else [v]) for k, v in where.items()):
             continue
         if fmt == "qa":
-            q, a = row.get(entry["prompt_field"]), row.get(entry["answer_field"])
-            value = chat_text([{"role": "user", "content": q}, {"role": "assistant", "content": a}]) if q and a else None
+            value = [{"role": "user", "content": row.get(entry["prompt_field"])},
+                     {"role": "assistant", "content": row.get(entry["answer_field"])}]
         elif fmt == "chat":
-            value = chat_text(row.get(field)) if row.get(field) else None
+            value = [{"role": m.get("role"), "content": m.get("content")} for m in row.get(field) or []]
         else:
             value = row.get(field)
+        if fmt in ("qa", "chat"):
+            if not value or not all(m["role"] and m["content"] for m in value):
+                continue
+            if not messages:
+                value = chat_text(value)
         if value:
             yield value
+
+
+def pii_cleaner(cfg):
+    # pii replacement only: it replaces text inside a message and never drops one
+    only = {k: False for k in clean_steps}
+    only.update({k: v for k, v in cfg.items() if k not in only})
+    only["pii"] = cfg["pii"]
+    return Cleaner(only, dedup=None, decontam=None, lid=None, scorer=None)
+
+
+def clean_chats(chats, judge, scrub):
+    # filters judge the words of each conversation, pii is replaced inside each message, then the template is applied
+    out = []
+    for msgs in chats:
+        if judge is not None and not judge.process([plain_text(msgs)]):
+            continue
+        if scrub is not None:
+            new = scrub.process([m["content"] for m in msgs])
+            if len(new) != len(msgs):
+                raise RuntimeError("pii scrubbing dropped a message instead of replacing text")
+            msgs = [{"role": m["role"], "content": c} for m, c in zip(msgs, new)]
+        text = chat_text(msgs)
+        if text:
+            out.append(text)
+    return out
 
 
 def special_ids(tok):
@@ -173,12 +209,14 @@ def revision_of(dataset):
         return None
 
 
-def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, docs_fn=doc_iter, batch_docs=256,
+def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, docs_fn=None, batch_docs=256,
                    clean_defaults=None, shared=None, make=None):
     out = os.path.join(root, name)
     os.makedirs(out, exist_ok=True)
     for f in glob.glob(os.path.join(out, "*.bin")):
         os.remove(f)
+    live = docs_fn is None
+    docs_fn = docs_fn or (lambda e, s: doc_iter(e, s, messages=True))
     shared = shared or Shared(root)
     make = make or (lambda cfg, dedup: make_cleaner(cfg, dedup, shared))
     ids, rng = special_ids(tok), np.random.default_rng(seed)
@@ -190,7 +228,9 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
         if ccfg.get("minhash") and dedup is None:
             mh = ccfg["minhash"]
             dedup = MinHashDedup(**(mh if isinstance(mh, dict) else {}))
-        cleaner = make(ccfg, dedup)
+        chat = entry.get("format") in ("chat", "qa")
+        cleaner = make({**ccfg, "pii": False} if chat else ccfg, dedup)
+        scrub = pii_cleaner(ccfg) if chat and ccfg.get("pii") else None
         budget, fim_rate = num(entry["tokens"]), float(entry.get("fim_rate", 0))
         min_len = num(entry.get("min_doc_tokens", 0))
         got = docs = batches = 0
@@ -198,7 +238,9 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
 
         def take(batch):
             nonlocal got, docs, need_val
-            if cleaner is not None:
+            if batch and isinstance(batch[0], list):
+                batch = clean_chats(batch, cleaner, scrub)
+            elif cleaner is not None:
                 batch = cleaner.process(batch)
             for doc in encode_docs(tok, batch, ids, fim_rate, rng):
                 if len(doc) < min_len:
@@ -211,8 +253,8 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
                     got += len(doc)
                 docs += 1
 
-        for text in docs_fn(entry, seed + ei):
-            buf.append(text)
+        for item in docs_fn(entry, seed + ei):
+            buf.append(item)
             if len(buf) < batch_docs:
                 continue
             take(buf)
@@ -227,15 +269,18 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
         if got < budget:
             print(f"warning: {src} ran out at {got:,} of {budget:,} tokens", flush=True)
         hub = bool(entry.get("dataset"))
+        rep = cleaner.report() if cleaner else None
+        if scrub is not None:
+            rep = dict(rep or {}, pii=scrub.report().get("pii", {}))
         stats.append({"dataset": src, "url": f"https://huggingface.co/datasets/{src}" if hub else src,
-                      "revision": revision_of(src) if hub and docs_fn is doc_iter else None,
+                      "revision": revision_of(src) if hub and live else None,
                       "downloaded": time.strftime("%Y-%m-%d"), "config": entry.get("config"),
                       "data_dir": entry.get("data_dir"), "files": entry.get("files"), "field": entry.get("field", "text"),
                       "format": entry.get("format", "text"), "fim_rate": fim_rate, "min_doc_tokens": min_len,
                       "budget": budget, "train_tokens": got, "docs": docs,
                       "license": entry.get("license", "unrecorded"),
                       "opt_out": entry.get("opt_out", "follow the dataset's opt-out process"),
-                      "filters": ccfg, "clean": cleaner.report() if cleaner else None})
+                      "filters": ccfg, "clean": rep})
     val.flush()
     train.flush()
     meta = {"source": name, "entries": stats, "val_tokens": val.total, "train_tokens": train.total,
