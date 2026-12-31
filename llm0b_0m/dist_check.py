@@ -76,7 +76,9 @@ def case_train(cfg, d, optimizer="adamw"):
     model, opt = build(cfg, d, optimizer=optimizer)
     run(model, opt, cfg, d, range(3))
     diff = max_diff(par.full_state(model, d), ref)
-    return {"max_diff": diff, "ok": diff < 1e-4}
+    # muon runs newton-schulz in bf16 on gpu, so the check uses a tolerance that matches bf16 precision
+    tol = 2e-3 if optimizer == "muon" and next(model.parameters()).device.type == "cuda" else 1e-4
+    return {"max_diff": diff, "ok": diff < tol}
 
 
 def case_dcp(cfg, d, out):
