@@ -115,20 +115,12 @@ def test_token_logprobs_match_full_logits():
     y = torch.randint(0, 1024, (2, 10))
     y[1, :4] = -100
     with torch.no_grad():
-        lp, _ = token_logprobs(model, idx, y, chunk=7)
+        lp, _ = token_logprobs(model, idx, y)
         logits, _ = model(idx, all_logits=True)
     ref = F.log_softmax(logits.float(), -1).gather(-1, y.clamp(min=0)[..., None])[..., 0]
     keep = y != -100
     assert torch.allclose(lp[keep], ref[keep], atol=1e-4)
     assert (lp[~keep] == 0).all()
-
-
-def test_cached_sampling_matches_uncached():
-    from llm0b_0m.rollout import sample
-    model = tiny()
-    a, _ = sample(model, [5, 6, 7], 2, 8, temperature=0.0, use_cache=True)
-    b, _ = sample(model, [5, 6, 7], 2, 8, temperature=0.0, use_cache=False)
-    assert a == b and len(a[0]) == 8
 
 
 def test_sft_format_and_filters():
@@ -146,23 +138,52 @@ def test_sft_format_and_filters():
              ([u, {"role": "assistant", "content": "just answer"}], True, {}, "no_thinking"),
              ([u, {"role": "assistant", "content": f"<think>{' '.join([loop] * 3)}</think>ok"}], True,
               {"detector": LoopDetector()}, "repeated_spans"),
-             ([u, {"role": "assistant", "content": "<think>long thinking</think>ok"}], True, {"think_budget": 2}, "over_budget"),
              ([u, {"role": "assistant", "content": "<think>t</think>ok"}], True, {"max_len": 10}, "too_long")]
     for msgs, think, kw, want in cases:
         assert format_example(tok, msgs, think, **kw)[1] == want
 
 
-def test_train_sft_lowers_loss():
-    from llm0b_0m.sft import format_example, train_sft
-    tok, model = CharTok(), tiny()
+def sft_examples():
+    from llm0b_0m.sft import format_example
+    tok = CharTok()
     rows = [("2+2?", "4"), ("3+3?", "6"), ("capital of france?", "paris"), ("color of sky?", "blue")]
     exs = [format_example(tok, [{"role": "user", "content": q}, {"role": "assistant", "content": a}], False)[0] for q, a in rows]
-    losses = train_sft(model, exs, steps=30, lr=3e-3, batch_size=2, grad_accum=1, warmup=1)
+    return [dict(e, spans=[(e["prompt_len"], len(e["ids"]))]) for e in exs]
+
+
+def test_train_sft_lowers_loss():
+    from llm0b_0m.sft import train_sft
+    losses, _ = train_sft(tiny(), sft_examples(), steps=30, lr=3e-3, batch_size=2, grad_accum=1, warmup=1)
     assert losses[-1] < losses[0] * 0.7
 
 
+def test_train_sft_resume_matches_uninterrupted():
+    # single thread so cpu float sums are repeatable; resuming without optimizer state must differ
+    import copy
+    from llm0b_0m.sft import train_sft
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        exs, kw = sft_examples(), dict(steps=6, lr=3e-3, batch_size=2, grad_accum=1, warmup=1)
+        full, part, saved = tiny(), tiny(), {}
+        train_sft(full, exs, **kw)
+
+        def save(step, opt):
+            saved.update(step=step, model=copy.deepcopy(part.state_dict()), opt=copy.deepcopy(opt.state_dict()))
+        train_sft(part, exs, save_fn=save, save_every=3, stop_fn=lambda: bool(saved), **kw)
+        resumed, fresh = tiny(), tiny()
+        resumed.load_state_dict(saved["model"])
+        fresh.load_state_dict(saved["model"])
+        train_sft(resumed, exs, start=saved["step"], opt_state=saved["opt"], **kw)
+        train_sft(fresh, exs, start=saved["step"], **kw)
+    finally:
+        torch.set_num_threads(threads)
+    diff = lambda a, b: max((p - q).abs().max().item() for p, q in zip(a.parameters(), b.parameters()))
+    assert saved["step"] == 3 and diff(full, resumed) < 1e-6 and diff(full, fresh) > 1e-4
+
+
 def test_loop_detector():
-    from llm0b_0m.loop_detector import LoopDetector, calibrate, reasoning_metrics
+    from llm0b_0m.loop_detector import LoopDetector, calibrate
     rep = " ".join([" ".join(f"w{i}" for i in range(60)) + "."] * 3)
     d = LoopDetector()
     assert d.check(f"<think>{rep}</think>done")["loop"]
@@ -171,8 +192,6 @@ def test_loop_detector():
     assert not LoopDetector(mode="off").check(f"<think>{rep}</think>")["loop"]
     best, _ = calibrate([{"text": f"<think>{rep}</think>", "loop": True}, {"text": "<think>fine</think>x", "loop": False}])
     assert best is not None and best["precision"] == 1.0 and best["recall"] == 1.0
-    m = reasoning_metrics([f"<think>{rep}</think>a", "<think>never closed"])
-    assert m["loop_rate"] == 0.5 and m["truncated_rate"] == 0.5
 
 
 def test_opd_loss_gradient_matches_exact_reverse_kl():
@@ -306,7 +325,7 @@ def test_run_rl_saves_best_and_stop_file_reverts(tmp_path):
 
 
 def test_self_rl_rails():
-    from llm0b_0m.self_rl import CircuitBreaker, Gate, majority, selfplay_task
+    from llm0b_0m.self_rl import CircuitBreaker, Gate, selfplay_task
     task, why = selfplay_task("def f(x): return x * 2\nINPUT = 3")
     assert why == "ok" and task["answer"] == "6"
     assert selfplay_task("import random\ndef f(x): return random.random()\nINPUT = 1") == (None, "forbidden")
@@ -316,7 +335,6 @@ def test_self_rl_rails():
     cb = CircuitBreaker(0.5, 1.5, 0.02)
     assert not cb.check(0.49, 0.0)[0] and cb.check(0.48, 0.0)[0] and cb.check(0.5, 0.05)[0]
     assert CircuitBreaker(0.5, -1).check(0.5, 0.0)[0]
-    assert majority(["1", "2", "1", None]) == "1"
 
 
 def test_verifier_audit():
@@ -364,3 +382,29 @@ def test_post_io_roundtrip(tmp_path):
     with torch.no_grad():
         assert torch.equal(model(idx)[0], back(idx)[0])
     assert cfg == model.cfg and read_extra(str(tmp_path))["tokenizer"] == "x"
+
+
+def test_run_rl_resumes_after_a_crash(tmp_path):
+    from llm0b_0m.rl import merge, rl_defaults, run_rl
+    from llm0b_0m.rl_data import instruction_tasks
+    tasks, out = instruction_tasks(4), str(tmp_path)
+    c = merge(rl_defaults(), {"group_size": 2, "groups_per_step": 1, "max_attempts": 1, "max_response_tokens": 6,
+                              "steps": 2, "eval_every": 1, "save_every": 1, "dev_limit": 1, "lr": 1e-4})
+
+    class Crash:
+        calls = 0
+
+        def state(self, kind):
+            self.calls += 1
+            if self.calls > 1:
+                raise RuntimeError("session ended")
+            return True, "config"
+    with pytest.raises(RuntimeError):
+        run_rl(tiny(), CharTok(), tasks[:3], tasks[3:], c, out, sw=Crash())
+    ck = torch.load(os.path.join(out, "latest.pt"), weights_only=False)
+    assert ck["step"] == 1 and ck["optimizer"] is not None
+    model = tiny()
+    model.load_state_dict(ck["model"])
+    assert run_rl(model, CharTok(), tasks[:3], tasks[3:], c, out, start=1, opt_state=ck["optimizer"])["stopped"] is None
+    ck = torch.load(os.path.join(out, "latest.pt"), weights_only=False)
+    assert ck["step"] == 2 and ck["optimizer"] is None

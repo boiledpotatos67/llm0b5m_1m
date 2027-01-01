@@ -40,33 +40,23 @@ def layer_stats(model, x, batch=8, amp=None):
     return out
 
 
-def fineweb_tokens(tok, n_tokens, seq_len):
-    from datasets import load_dataset
-    ids = []
-    for d in load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True):
-        ids += tok.encode(d["text"]) + [tok.eos_token_id]
-        if len(ids) >= n_tokens:
-            break
-    n = len(ids) // seq_len
-    return torch.tensor(ids[:n * seq_len]).view(n, seq_len)
-
-
 def main():
     ap = argparse.ArgumentParser(description="per-layer MoE routing health of a checkpoint (runs in its own process)")
     ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--data_dir", required=True, help="a prepared token folder, e.g. /tmp/data_mix/web; its val shards are read")
     ap.add_argument("--tokens", type=int, default=65536)
     ap.add_argument("--seq_len", type=int, default=1024)
-    ap.add_argument("--tokenizer", default="Qwen/Qwen3-0.6B-Base")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
+    from .data import TokenShards, batch_rng
     from .post_io import load_policy
-    from .rollout import load_tokenizer, make_amp, pick_device
+    from .rollout import make_amp, pick_device
     dev = pick_device(a.device)
     model, _ = load_policy(a.ckpt, dev)
     amp, _ = make_amp(dev)
-    x = fineweb_tokens(load_tokenizer(a.tokenizer), a.tokens, a.seq_len).to(dev)
-    rows = layer_stats(model, x, amp=amp)
+    x, _ = TokenShards(a.data_dir, "val").sample(batch_rng(0, 0, 0, 0), max(1, a.tokens // a.seq_len), a.seq_len)
+    rows = layer_stats(model, x.to(dev), amp=amp)
     if a.json:
         print(json.dumps(rows))
         return

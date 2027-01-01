@@ -1,7 +1,7 @@
 import argparse
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from llm0b_0m.sft import render
+from llm0b_0m.chat_format import render
 
 
 def load(path, tokenizer=None):

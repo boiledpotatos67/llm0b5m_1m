@@ -15,11 +15,12 @@ from . import parallel as par
 from . import run_config
 from .config import get_config
 from .data import OnePass, TokenShards, batch_rng
-from .guard import SpikeGuard, log_incident
+from .guard import SpikeGuard
 from .mix import Mixture, load_spec
 from .model import MoETransformer, count_parameters, init_local, moe_layers, set_activation_checkpointing, set_expert_impl
 from .muon import Combined, Muon, muon_params
 from .pin import pin
+from .post_io import log_incident
 
 arch_free = ("name", "max_seq_len")
 
@@ -229,7 +230,6 @@ def build_parser():
     ap.add_argument("--ac", default="none", choices=["none", "selective", "full"])
     ap.add_argument("--ac_every", type=int, default=2)
     ap.add_argument("--fsdp_bf16_params", action="store_true")
-    ap.add_argument("--sampler", default="onepass", choices=["onepass", "random"])
     ap.add_argument("--compile", action="store_true")
     return ap
 
@@ -270,7 +270,7 @@ def main(argv=None):
 
     def incident(**kw):
         if d.main:
-            log_incident(args.out_dir, **kw)
+            log_incident(args.out_dir, "train", **kw)
 
     if d.main:
         with open(os.path.join(args.out_dir, "config_resolved.yaml"), "w") as f:
@@ -355,15 +355,13 @@ def main(argv=None):
     accum = args.global_batch_tokens // per_micro
     steps = max(1, int(args.train_tokens // args.global_batch_tokens))
     per_step = accum * d.world * args.micro_batch
-    mixture = sampler = train_data = None
+    mixture = sampler = None
     if args.mix:
         mixture = Mixture(load_spec(args.mix), args.seq_len, args.seed, steps, per_step, args.mix_stage, args.data_dir)
         val_sets = mixture.val
     else:
-        train_data = TokenShards(args.data_dir, "train")
         val_sets = {"val": TokenShards(args.data_dir, "val")}
-        if args.sampler == "onepass":
-            sampler = OnePass(train_data, args.seq_len, args.seed)
+        sampler = OnePass(TokenShards(args.data_dir, "train"), args.seq_len, args.seed)
 
     note(f"preset={cfg.name} total={total / 1e6:.1f}M active={active / 1e6:.1f}M device={dev.type} amp={precision} "
          f"gpus={d.world} parallel={d.mode} ep={d.ep} optimizer={args.optimizer} schedule={args.schedule} "
@@ -383,10 +381,8 @@ def main(argv=None):
         for m in range(accum):
             if mixture:
                 x, y = mixture.sample(k, [(m * d.world + d.rank) * args.micro_batch + b for b in range(args.micro_batch)])
-            elif sampler:
-                x, y = sampler.batch(((k * accum + m) * d.world + d.rank) * args.micro_batch, args.micro_batch)
             else:
-                x, y = train_data.sample(batch_rng(args.seed, k, m, d.rank), args.micro_batch, args.seq_len)
+                x, y = sampler.batch(((k * accum + m) * d.world + d.rank) * args.micro_batch, args.micro_batch)
             out.append((x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)))
         return out
 

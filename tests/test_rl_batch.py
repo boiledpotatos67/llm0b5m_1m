@@ -35,3 +35,13 @@ def test_groups_and_stop_tokens():
 def test_unused_tasks():
     tasks = [{"prompt": "a", "answer": "1"}, {"prompt": "b", "answer": "2"}, {"prompt": "c", "answer": "3"}]
     assert unused_tasks(tasks, [{"prompt": "b"}]) == [tasks[0], tasks[2]]
+
+
+def test_rl_loads_tasks_from_jsonl(tmp_path):
+    import json
+    from llm0b_0m.rl_data import load_tasks
+    p = tmp_path / "tasks.jsonl"
+    p.write_text("".join(json.dumps({"id": f"t{i}", "kind": "math", "prompt": f"{i} + 1?", "answer": str(i + 1)}) + "\n"
+                         for i in range(40)))
+    train, dev = load_tasks({"math": str(p), "code": "none"}, limit=100)
+    assert len(train) == 36 and len(dev) == 4 and all(t["kind"] == "math" for t in train + dev)

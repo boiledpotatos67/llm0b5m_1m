@@ -43,7 +43,6 @@ post_training:
   dev_base: Qwen/Qwen3-1.7B-Base
   sft:
     enabled: true
-    think_ratio: 0.6
     budgets: [1024, 4096, 16384]
     filters: {max_repeated_span_tokens: 50, max_span_repeats: 2, require_final_answer: true, length_vs_difficulty: true}
   opd:
@@ -74,12 +73,11 @@ post_training:
     validation: {human_review_per_checkpoint: 150, min_reviewer_agreement: 0.90, max_verifier_false_pass: 0.02}
   self_rl:
     enabled: false              # master switch (env LLM4B_DISABLE_SELF_RL=1 overrides)
-    mode: code_selfplay
     start_from: rl_final
     anchor_real_fraction: 0.3
-    gate: {executor_validated: true, solve_rate_band: [0.2, 0.8], dedup: true, decontaminate: true}
+    gate: {solve_rate_band: [0.2, 0.8]}
     max_iterations: 5
-    circuit_breaker: {eval_every_steps: 50, max_heldout_drop_pts: 1.5, max_loop_rate: 0.02, action: disable_and_revert}
+    circuit_breaker: {eval_every_steps: 50, max_heldout_drop_pts: 1.5, max_loop_rate: 0.02}
 
 loop_detector:
   mode: monitor

@@ -31,10 +31,3 @@ chat_template = r"""{%- for m in messages -%}
 {{- '<|im_start|>assistant\n' -}}
 {%- if enable_thinking is defined and not enable_thinking -%}{{- '<think>\n\n</think>\n\n' -}}{%- endif -%}
 {%- endif -%}"""
-
-
-def write_template(out_dir):
-    from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(out_dir)
-    tok.chat_template = chat_template
-    tok.save_pretrained(out_dir)

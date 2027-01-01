@@ -2,7 +2,6 @@ import argparse
 import json
 import os
 import random
-import re
 import time
 from collections import Counter
 
@@ -10,15 +9,6 @@ from .loop_detector import LoopDetector
 from .rl_data import gsm8k_tasks, jsonl_tasks, math_suffix
 from .sft import split_think
 from .verifiers import verify
-
-
-def gsm8k_rows(rows):
-    # human step-by-step solutions as thinking traces; calculator annotations removed
-    for r in rows:
-        steps, ans = r["answer"].split("####")
-        ans = ans.strip().replace(",", "")
-        yield {"prompt": r["question"] + math_suffix, "thinking": re.sub(r"<<[^>]*>>", "", steps).strip(),
-               "answer": f"The answer is \\boxed{{{ans}}}.", "gold": ans}
 
 
 def nothink_rows(rows):
@@ -56,10 +46,9 @@ def mix(paths, out, seed=0):
 def judge(t, outs, keep, max_think_words, det, stats, rows):
     # rejection sampling for one task: finished, correct, loop-free and within budget, up to keep traces
     kept = 0
-    for o in outs:
+    for text, stopped in outs:
         if kept >= keep:
             break
-        text, stopped = (o, True) if isinstance(o, str) else o
         thinking, answer = split_think(text)
         if not stopped:
             stats["truncated"] += 1
@@ -77,14 +66,9 @@ def judge(t, outs, keep, max_think_words, det, stats, rows):
             rows.append({"prompt": t["prompt"], "thinking": thinking, "answer": answer, "source": "teacher"})
 
 
-def teacher_traces(tasks, generate, n=4, keep=1, max_think_words=None, detector=None, batch=1, log=None, stop=None):
-    # off-policy distillation data; batch > 1 means generate takes a list of prompts; stop is checked between batches
+def teacher_traces(tasks, generate, n=4, keep=1, max_think_words=None, detector=None, batch=16, log=None, stop=None):
+    # off-policy distillation data; generate maps a list of prompts to (text, finished) pairs; stop is checked between batches
     det, stats, rows = detector or LoopDetector(), Counter(), []
-    if batch <= 1:
-        for t in tasks:
-            judge(t, generate(t["prompt"], n), keep, max_think_words, det, stats, rows)
-            stats["tasks"] += 1
-        return rows, stats
     for s in range(0, len(tasks), batch):
         if stop and stop():
             break
@@ -109,11 +93,8 @@ def hf_generator(name, device, max_new_tokens=1024, temperature=0.6, top_p=0.95,
 
 
 def main():
-    ap = argparse.ArgumentParser(description="reasoning trace data: gsm8k traces, teacher traces, mixing")
+    ap = argparse.ArgumentParser(description="reasoning trace data: teacher traces, nothink rows, unused rl tasks, mixing")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    g = sub.add_parser("gsm8k")
-    g.add_argument("--out", required=True)
-    g.add_argument("--split", default="train")
     t = sub.add_parser("teacher")
     t.add_argument("--teacher", default="Qwen/Qwen3-1.7B")
     t.add_argument("--tasks", default="gsm8k", help="gsm8k or a tasks jsonl")
@@ -143,10 +124,7 @@ def main():
     m.add_argument("--out", required=True)
     m.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
-    if a.cmd == "gsm8k":
-        from datasets import load_dataset
-        print("wrote", write_jsonl(a.out, gsm8k_rows(load_dataset("openai/gsm8k", "main", split=a.split))), "rows to", a.out)
-    elif a.cmd == "nothink":
+    if a.cmd == "nothink":
         rows = [json.loads(l) for p in a.inputs for l in open(p) if l.strip()]
         print("wrote", write_jsonl(a.out, nothink_rows(rows)), "rows to", a.out)
     elif a.cmd == "unused":

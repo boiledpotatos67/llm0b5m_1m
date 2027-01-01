@@ -4,8 +4,6 @@ import os
 import time
 
 import torch
-import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
 from . import model as model_mod
 from .chat_format import render
@@ -65,66 +63,21 @@ def decode(tok, ids):
     return tok.decode(ids, skip_special_tokens=False)
 
 
-@torch.no_grad()
-def sample(model, prompt_ids, n, max_new_tokens, temperature=1.0, top_p=1.0, stop_ids=(), device="cpu",
-           amp=None, use_cache=True):
+def sample(model, prompt_ids, n, max_new_tokens, temperature=1.0, top_p=1.0, stop_ids=(), device="cpu", amp=None):
     # n samples of one prompt; returns (response ids incl. stop token, stopped flags)
-    was = model.training
-    model.eval()
-    max_new_tokens = max(0, min(max_new_tokens, model.cfg.max_seq_len - len(prompt_ids)))
-    seq = torch.tensor([list(prompt_ids)] * n, device=device)
-    inp, stops = seq, set(stop_ids)
-    cache = [{} for _ in model.layers] if use_cache else None
-    out, done = [[] for _ in range(n)], [False] * n
-    for _ in range(max_new_tokens):
-        with autocast(torch.device(device), amp):
-            logits, _ = model(inp if use_cache else seq, cache=cache)
-        nxt = model_mod.sample_next(logits[:, -1].float(), temperature, top_p)
-        for i, t in enumerate(nxt[:, 0].tolist()):
-            if not done[i]:
-                out[i].append(t)
-                done[i] = t in stops
-        if all(done):
-            break
-        seq, inp = torch.cat([seq, nxt], 1), nxt
-    model.train(was)
-    return out, done
+    outs, dones = sample_batch(model, [prompt_ids], n, max_new_tokens, temperature, top_p, stop_ids, device, amp)
+    return outs[0], dones[0]
 
 
-def _lp_chunk(h, w, y):
-    logits = F.linear(h, w).float()
-    return logits.gather(-1, y.clamp(min=0)[:, None])[:, 0] - torch.logsumexp(logits, -1)
-
-
-def chunked_logprobs(x, w, targets, chunk=1024):
-    h, y = x.reshape(-1, x.size(-1)), targets.reshape(-1)
-    parts = [checkpoint(_lp_chunk, h[i:i + chunk], w, y[i:i + chunk], use_reentrant=False) for i in range(0, h.size(0), chunk)]
-    return torch.cat(parts).masked_fill(y == -100, 0.0).view(targets.shape)
-
-
-def token_logprobs(model, idx, targets, chunk=1024):
-    # per-token log p(target) plus the model's aux/z regulariser, without full logits
-    box, orig = [], model_mod.chunked_cross_entropy
-
-    def grab(x, w, y, *a, **k):
-        if not box:
-            box.append(chunked_logprobs(x, w, y, chunk))
-        return x.new_zeros((), dtype=torch.float32)
-
-    model_mod.chunked_cross_entropy = grab
-    try:
-        reg, _ = model(idx, targets)
-    finally:
-        model_mod.chunked_cross_entropy = orig
-    if not box:
-        raise RuntimeError("model.forward did not call chunked_cross_entropy")
-    return box[0], reg
+def token_logprobs(model, idx, targets):
+    # per-token log p(target) plus the model's router regulariser, without full logits
+    return model(idx, targets, logprobs=True)
 
 
 @torch.no_grad()
-def hf_logprobs(hf, idx, targets, chunk=1024):
+def hf_logprobs(hf, idx, targets):
     h = hf.get_decoder()(input_ids=idx).last_hidden_state
-    return chunked_logprobs(h, hf.get_output_embeddings().weight, targets, chunk)
+    return model_mod.chunked_logprobs(h, hf.get_output_embeddings().weight, targets)
 
 
 def pad_batch(seqs, prompt_lens, pad_id=0, device="cpu"):

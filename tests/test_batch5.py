@@ -10,7 +10,7 @@ import yaml
 from llm0b_0m import run_config, switches
 from llm0b_0m.ckpt import save_pt
 from llm0b_0m.config import get_config
-from llm0b_0m.model import MoETransformer, count_parameters
+from llm0b_0m.model import MoETransformer
 from llm0b_0m.pin import pin
 from llm0b_0m.train import build_optimizer, parse_args
 
@@ -66,14 +66,6 @@ def test_switch_precedence(tmp_path, monkeypatch):
     monkeypatch.delenv("LLM4B_DISABLE_SELF_RL")
     (tmp_path / "STOP_RL").write_text("")
     assert switches.Switches(cfg, str(tmp_path)).state("rl") == (False, "STOP_RL file")
-
-
-@pytest.mark.parametrize("dense,moe", [("micro_dense", "micro_0p1b"), ("mini_dense", "mini_0p5b"), ("4b_dense", "4b_a08b")])
-def test_dense_controls_match_moe_active_compute(dense, moe):
-    with torch.device("meta"):
-        dt, da = count_parameters(MoETransformer(get_config(dense)))
-        _, ma = count_parameters(MoETransformer(get_config(moe)))
-    assert dt == da and abs(da - ma) / ma < 0.01
 
 
 def test_dense_control_exports_to_qwen3(tmp_path):

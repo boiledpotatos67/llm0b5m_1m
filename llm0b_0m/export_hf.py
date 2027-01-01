@@ -112,7 +112,7 @@ def rounded_copy(model, dtype):
 
 def load_hf(out_dir, device):
     from transformers import AutoModelForCausalLM
-    model, info = AutoModelForCausalLM.from_pretrained(out_dir, torch_dtype=torch.float32, output_loading_info=True)
+    model, info = AutoModelForCausalLM.from_pretrained(out_dir, dtype=torch.float32, output_loading_info=True)
     return model.float().to(device).eval(), info
 
 

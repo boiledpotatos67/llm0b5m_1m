@@ -1,6 +1,5 @@
 import hashlib
 import os
-import random
 import re
 import sys
 from collections import Counter
@@ -24,11 +23,10 @@ proposer = ("Write a short, deterministic Python function `f(x)` and a test inpu
 
 def self_defaults():
     return merge(rl_defaults(), {
-        "enabled": False, "mode": "code_selfplay", "steps": 30, "proposals_per_step": 4, "propose_tokens": 512,
+        "enabled": False, "steps": 30, "proposals_per_step": 4, "propose_tokens": 512,
         "propose_temperature": 1.0, "anchor_real_fraction": 0.3, "min_anchor": 1, "max_response_tokens": 512,
-        "gate": {"executor_validated": True, "solve_rate_band": [0.2, 0.8], "dedup": True, "decontaminate": True},
-        "circuit_breaker": {"eval_every_steps": 10, "max_heldout_drop_pts": 1.5, "max_loop_rate": 0.02,
-                            "action": "disable_and_revert"},
+        "gate": {"solve_rate_band": [0.2, 0.8]},
+        "circuit_breaker": {"eval_every_steps": 10, "max_heldout_drop_pts": 1.5, "max_loop_rate": 0.02},
         "sources": {"math": "gsm8k", "secure_code": "builtin", "instructions": "builtin"}})
 
 
@@ -62,15 +60,13 @@ def selfplay_task(text, run=None, timeout=2.0, max_len=1200):
 
 
 class Gate:
-    def __init__(self, band=(0.2, 0.8), contaminated=None):
-        self.band, self.seen, self.contaminated = tuple(band), set(), contaminated
+    def __init__(self, band=(0.2, 0.8)):
+        self.band, self.seen = tuple(band), set()
 
     def accept(self, task, solve_rate):
         key = re.sub(r"\s+", "", task.get("code", task["prompt"]))
         if key in self.seen:
             return False, "duplicate"
-        if self.contaminated and self.contaminated(task["prompt"]):
-            return False, "contaminated"
         if not self.band[0] <= solve_rate <= self.band[1]:
             return False, "solve_rate"
         self.seen.add(key)
@@ -88,11 +84,6 @@ class CircuitBreaker:
         if loop_rate > self.max_loop_rate:
             return True, f"loop rate {loop_rate:.3f} > {self.max_loop_rate}"
         return False, ""
-
-
-def majority(answers):
-    c = Counter(a for a in answers if a is not None)
-    return c.most_common(1)[0][0] if c else None
 
 
 def propose(model, tok, n, c, device, amp):

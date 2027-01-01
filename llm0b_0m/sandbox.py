@@ -4,7 +4,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 # best effort isolation for verifier runs: rlimits, no sockets, own session, temp cwd,
@@ -85,8 +84,3 @@ def run_python(code, timeout=5.0, mem_mb=1024):
         return Result(p.returncode == 0 and not timed, p.returncode, out[-20000:], err[-5000:], timed)
     finally:
         shutil.rmtree(d, ignore_errors=True)
-
-
-def run_many(codes, timeout=5.0, workers=4):
-    with ThreadPoolExecutor(workers) as ex:
-        return list(ex.map(lambda c: run_python(c, timeout), codes))

@@ -1,7 +1,4 @@
-import json
 import math
-import os
-import time
 
 
 class SpikeGuard:
@@ -22,9 +19,3 @@ class SpikeGuard:
         self.bad = 0
         self.ema = self.beta * self.ema + (1 - self.beta) * loss
         return "ok"
-
-
-def log_incident(out_dir, **kw):
-    kw["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    with open(os.path.join(out_dir, "incidents.jsonl"), "a") as f:
-        f.write(json.dumps(kw) + "\n")

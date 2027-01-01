@@ -92,7 +92,7 @@ def build(src):
 @torch.no_grad()
 def check(model, path, seq_len=32, tol=2e-3):
     from transformers import AutoModelForCausalLM
-    hf = AutoModelForCausalLM.from_pretrained(path, torch_dtype=torch.float32).eval()
+    hf = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32).eval()
     idx = torch.randint(0, model.cfg.vocab_size, (2, seq_len), generator=torch.Generator().manual_seed(0))
     ours, _ = model.float()(idx, all_logits=True)
     diff = (ours.float() - hf(idx).logits.float()).abs().max().item()

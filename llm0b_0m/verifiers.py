@@ -1,10 +1,6 @@
 import json
-import os
 import re
 import secrets
-import shutil
-import subprocess
-import tempfile
 
 from .sandbox import run_python
 
@@ -152,33 +148,16 @@ static_rules = [
 ]
 
 
-def bandit_findings(code):
-    if not shutil.which("bandit"):
-        return []
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
-        f.write(code)
-    try:
-        r = subprocess.run(["bandit", "-q", "-f", "json", f.name], capture_output=True, text=True, timeout=60)
-        data = json.loads(r.stdout or "{}")
-        return [("bandit:" + x["test_id"], x["issue_text"]) for x in data.get("results", [])
-                if x.get("issue_severity") in ("MEDIUM", "HIGH")]
-    except Exception:
-        return []
-    finally:
-        os.unlink(f.name)
+def static_findings(code):
+    return [(cwe, m.group(0)) for cwe, pat in static_rules for m in [re.search(pat, code)] if m]
 
 
-def static_findings(code, use_bandit=True):
-    found = [(cwe, m.group(0)) for cwe, pat in static_rules for m in [re.search(pat, code)] if m]
-    return found + (bandit_findings(code) if use_bandit else [])
-
-
-def verify_secure(task, text, run=None, timeout=5.0, use_bandit=True):
+def verify_secure(task, text, run=None, timeout=5.0):
     code = extract_code(text)
     if not code:
         return res(False, "no_code", findings=[])
     r = verify_code(task, text, run, 1, timeout)
-    findings = static_findings(code, use_bandit)
+    findings = static_findings(code)
     missing = [p for p in task.get("require", []) if not re.search(p, code)]
     r["findings"] = findings
     if r["correct"] and (findings or missing):

@@ -1,15 +1,9 @@
-import json
-import os
 from collections import Counter
-
-import numpy as np
-import yaml
 
 from llm0b_0m.clean import Cleaner, code_quality, gopher_quality, gopher_repetition, merge_clean, scrub_pii
 from llm0b_0m.decontam import Decontaminator
 from llm0b_0m.dedup import MinHashDedup
 from llm0b_0m.prepare_mix import prepare_source
-from llm0b_0m.takedown import takedown
 
 good = ("Rivers shape the land over long periods of time. Water carries sand and small stones downstream, and the "
         "banks slowly change their form. Farmers have always settled near rivers because the soil is rich and the "
@@ -116,28 +110,3 @@ def test_prepare_source_records_cleaning_in_the_manifest(tmp_path):
     entry = meta["entries"][0]
     assert entry["clean"]["stats"]["exact_dup"] == 1 and entry["clean"]["stats"]["kept"] == 2
     assert entry["filters"] == {"pii": True, "minhash": True} and entry["url"].endswith("/fake")
-
-
-def test_takedown_finds_runs_and_removes_shards(tmp_path):
-    root = tmp_path / "data_mix"
-    (root / "code").mkdir(parents=True)
-    (root / "web").mkdir()
-    np.zeros(10, dtype=np.uint32).tofile(root / "code" / "train_0000.bin")
-    with open(root / "manifest.json", "w") as f:
-        json.dump({"code": {"entries": []}, "web": {"entries": []}}, f)
-    mix = tmp_path / "mix.yaml"
-    mix.write_text(yaml.safe_dump({"data_root": str(root), "sources": {"code": [], "web": []},
-                                   "stages": [{"name": "s", "until": 1.0, "weights": {"code": 0.5, "web": 0.5}}]}))
-    runs = tmp_path / "runs"
-    for name, log in (("a", f"preset=x data=-\nmix={mix} stage=scheduled\n"), ("b", "preset=x data=/somewhere/else\n"),
-                      ("c", f"preset=x data={root / 'code'}\n")):
-        (runs / name).mkdir(parents=True)
-        (runs / name / "train_log.txt").write_text(log)
-    rec = takedown(str(root / "code"), str(runs), "test", dry_run=True)
-    assert rec["affected_runs"] == [str(runs / "a"), str(runs / "c")]
-    assert (root / "code" / "train_0000.bin").exists()
-    takedown(str(root / "code"), str(runs), "test")
-    assert not (root / "code" / "train_0000.bin").exists()
-    with open(root / "manifest.json") as f:
-        assert json.load(f)["code"]["removed"]["reason"] == "test"
-    assert os.path.exists(root / "takedowns.jsonl")

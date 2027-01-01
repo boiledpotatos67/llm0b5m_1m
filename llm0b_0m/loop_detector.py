@@ -108,16 +108,6 @@ def calibrate(labeled, spans=(20, 30, 50, 80), repeats=(2, 3, 4), min_precision=
     return best, rows
 
 
-def reasoning_metrics(texts, stopped=None, detector=None):
-    detector = detector or LoopDetector()
-    n = max(len(texts), 1)
-    loops = sum(detector.check(t)["loop"] for t in texts)
-    trunc = sum((think_open in t and think_close not in t) or (stopped is not None and not stopped[i]) for i, t in enumerate(texts))
-    think = sum(len(thinking_part(t).split()) for t in texts if think_open in t)
-    ans = sum(len(answer_part(t).split()) if think_close in t else len(t.split()) for t in texts)
-    return {"loop_rate": loops / n, "truncated_rate": trunc / n, "think_words": think / n, "answer_words": ans / n}
-
-
 def main():
     ap = argparse.ArgumentParser(description="loop detector: sample for labelling, calibrate")
     sub = ap.add_subparsers(dest="cmd", required=True)

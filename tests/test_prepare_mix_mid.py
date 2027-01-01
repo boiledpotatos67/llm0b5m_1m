@@ -66,7 +66,7 @@ def test_filters_judge_what_was_said_not_the_template(tmp_path):
     c.write_text("".join(json.dumps({"messages": everyday(i)}) + "\n" for i in range(30)))
     meta = prepare_source("chat", [{"path": str(c), "format": "chat", "field": "messages", "tokens": 10**6,
                                     "clean": {"repetition": True}}], tok, str(tmp_path / "data"), 0, 1e6, seed=0)
-    assert meta["entries"][0]["docs"] == 30 and meta["entries"][0]["clean"]["stats"]["kept"] == 30
+    assert meta["entries"][0]["docs"] == 30 and meta["entries"][0]["clean"]["assistant_repetition"]["kept"] == 30
 
 
 def test_pii_replaced_inside_messages_with_template_intact(tmp_path):
@@ -79,3 +79,20 @@ def test_pii_replaced_inside_messages_with_template_intact(tmp_path):
     text = shard_text(tmp_path / "data" / "chat")
     assert "piyush.k1987@gmail.com" not in text and "Please send my notes to" in text
     assert "<|im_start|>assistant\n<think>\n\n</think>\n\nI can't send email" in text
+
+
+def test_repetition_judges_only_what_the_assistant_said(tmp_path):
+    para = ("Rivers shape the land over long periods of time. Water carries sand and small stones downstream, and the "
+            "banks slowly change their form. Farmers settle near rivers because the soil is rich and the water is close.")
+    rewrite = [{"role": "user", "content": "Fix the grammar in this paragraph:\n\n" + para},
+               {"role": "assistant", "content": para}]
+    looping = [{"role": "user", "content": "Give me a weekly gym plan."},
+               {"role": "assistant", "content": "\n".join(["Do three sets, then rest."] * 20 + [para])}]
+    c = tmp_path / "chat.jsonl"
+    c.write_text("".join(json.dumps({"messages": m}) + "\n" for m in (rewrite, looping)))
+    meta = prepare_source("chat", [{"path": str(c), "format": "chat", "field": "messages", "tokens": 10**6,
+                                    "clean": {"repetition": True}}], tok, str(tmp_path / "data"), 0, 1e6, seed=0)
+    e = meta["entries"][0]
+    assert e["docs"] == 1 and e["clean"]["assistant_repetition"]["kept"] == 1
+    text = shard_text(tmp_path / "data" / "chat")
+    assert "Fix the grammar" in text and "Do three sets" not in text

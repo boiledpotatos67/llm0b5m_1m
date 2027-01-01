@@ -40,6 +40,11 @@ def merge(base, over):
     return out
 
 
+def resume_key(c):
+    # settings a resumed run must share with the run it continues; steps and hours may change
+    return {k: v for k, v in c.items() if k not in ("steps", "max_hours")}
+
+
 def grpo_advantages(rewards, mask=None, eps=1e-6):
     mask = mask or [1.0] * len(rewards)
     vals = [r for r, m in zip(rewards, mask) if m]
@@ -175,19 +180,21 @@ def write_rollouts(path, step, groups):
 
 
 def run_rl(model, tok, train, dev, c, out_dir, device="cpu", amp=None, scaler=None, sw=None, kind="rl", run=None,
-           extra=None, seed=0):
+           extra=None, seed=0, start=0, opt_state=None):
     device = torch.device(device)
     os.makedirs(out_dir, exist_ok=True)
     log, det = Logger(out_dir, f"{kind}_log.jsonl"), detector_of(c)
-    sampler = TaskSampler(train, {k: v.get("weight", 1.0) for k, v in c["domains"].items()}, seed)
+    sampler = TaskSampler(train, {k: v.get("weight", 1.0) for k, v in c["domains"].items()}, seed + start)
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=c["lr"], betas=(0.9, 0.95),
                             weight_decay=0.0, fused=device.type == "cuda")
+    if opt_state:
+        opt.load_state_dict(opt_state)
     best_path, latest_path, score_path = (os.path.join(out_dir, f) for f in ("best.pt", "latest.pt", "best_score.json"))
     best = json.load(open(score_path))["dev_acc"] if os.path.exists(score_path) else -1.0
-    extra = dict(extra or {}, stage=kind, reward_version=reward_version)
+    extra = dict(extra or {}, stage=kind, reward_version=reward_version, rl=resume_key(c))
     pad = tok.pad_token_id if getattr(tok, "pad_token_id", None) is not None else tok.eos_token_id
-    start, per_round = time.time(), max(c["groups_per_step"], c.get("rollout_tasks") or 0)
-    for step in range(c["steps"]):
+    t0, per_round = time.time(), max(c["groups_per_step"], c.get("rollout_tasks") or 0)
+    for step in range(start, c["steps"]):
         if sw is not None:
             on, why = sw.state(kind)
             if not on:
@@ -196,8 +203,8 @@ def run_rl(model, tok, train, dev, c, out_dir, device="cpu", amp=None, scaler=No
                     copy_ckpt(best_path, latest_path)
                 log_incident(out_dir, f"{kind}_switched_off", step=step, why=why, reverted_to_best=reverted)
                 return {"stopped": why, "best": best}
-        if c.get("max_hours") and time.time() - start > c["max_hours"] * 3600:
-            save_model(out_dir, model, model.cfg, "latest.pt", step, extra)
+        if c.get("max_hours") and time.time() - t0 > c["max_hours"] * 3600:
+            save_model(out_dir, model, model.cfg, "latest.pt", step, extra, opt, scaler)
             print(f"{kind}: time limit reached after {step} steps; saved latest", flush=True)
             return {"stopped": "max_hours", "best": best}
         groups, tried = [], []
@@ -224,9 +231,12 @@ def run_rl(model, tok, train, dev, c, out_dir, device="cpu", amp=None, scaler=No
             if e["dev_acc"] > best:
                 best = e["dev_acc"]
                 save_model(out_dir, model, model.cfg, "best.pt", step + 1, dict(extra, **e))
-                json.dump({"dev_acc": best, "step": step + 1}, open(score_path, "w"))
+                with open(score_path + ".tmp", "w") as f:
+                    json.dump({"dev_acc": best, "step": step + 1}, f)
+                os.replace(score_path + ".tmp", score_path)
         if (step + 1) % c["save_every"] == 0 or step == c["steps"] - 1:
-            save_model(out_dir, model, model.cfg, "latest.pt", step + 1, extra)
+            last = step == c["steps"] - 1
+            save_model(out_dir, model, model.cfg, "latest.pt", step + 1, extra, None if last else opt, None if last else scaler)
     return {"stopped": None, "best": best}
 
 
@@ -260,12 +270,21 @@ def main(argv=None):
     tok = load_tokenizer(tok_name)
     train, dev_tasks = load_tasks(c["sources"], c["task_limit"], seed=a.seed)
     print(f"tasks train={len(train)} dev={len(dev_tasks)}")
-    model, _ = load_policy(a.init, dev)
+    latest = os.path.join(a.out, "latest.pt")
+    prev = torch.load(latest, map_location="cpu", weights_only=False, mmap=True) if os.path.exists(latest) else None
+    if prev is not None and (prev.get("optimizer") is None or prev["extra"].get("rl") != resume_key(c)):
+        raise SystemExit(f"{a.out} holds a finished run or one with other settings; use a new --out")
+    model, _ = load_policy(latest if prev is not None else a.init, dev)
     set_activation_checkpointing(model, a.ac)
     amp, scaler = make_amp(dev, a.precision)
+    if prev is not None and scaler and prev.get("scaler"):
+        scaler.load_state_dict(prev["scaler"])
+    if prev is not None:
+        print(f"resuming from step {prev['step']}")
     sw = switches.Switches(cfg, a.out, keys)
     r = run_rl(model, tok, train, dev_tasks, c, a.out, dev, amp, scaler, sw, "rl",
-               extra={"tokenizer": tok_name, "parent": a.init}, seed=a.seed)
+               extra={"tokenizer": tok_name, "parent": a.init}, seed=a.seed,
+               start=prev["step"] if prev is not None else 0, opt_state=prev["optimizer"] if prev is not None else None)
     print("rl finished:", r)
     return 0
 

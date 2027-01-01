@@ -318,16 +318,22 @@ class MTPBlock(nn.Module):
         return h, self.norm(h)
 
 
-def _ce_chunk(h, w, y):
-    return F.cross_entropy(F.linear(h, w).float(), y, reduction="sum")
+def _lp_chunk(h, w, y):
+    logits = F.linear(h, w).float()
+    return logits.gather(-1, y.clamp(min=0)[:, None])[:, 0] - torch.logsumexp(logits, -1)
 
 
-def chunked_cross_entropy(x, w, targets, chunk=8192):
+def chunked_logprobs(x, w, targets, chunk=2048):
+    # log p(target) per token without holding all logits at once; -100 targets give 0
     h, y = x.reshape(-1, x.shape[-1]), targets.reshape(-1)
-    total = torch.zeros((), dtype=torch.float32, device=h.device)
-    for i in range(0, h.shape[0], chunk):
-        total = total + checkpoint(_ce_chunk, h[i:i + chunk], w, y[i:i + chunk], use_reentrant=False)
-    return total / y.numel()
+    parts = [checkpoint(_lp_chunk, h[i:i + chunk], w, y[i:i + chunk], use_reentrant=False)
+             for i in range(0, h.shape[0], chunk)]
+    return torch.cat(parts).masked_fill(y == -100, 0.0).view(targets.shape)
+
+
+def chunked_cross_entropy(x, w, targets, chunk=2048):
+    # mean over the tokens whose target is not -100
+    return -chunked_logprobs(x, w, targets, chunk).sum() / (targets != -100).sum().clamp(min=1)
 
 
 def sample_next(logits, temperature=0.8, top_p=0.95):
@@ -383,7 +389,7 @@ class MoETransformer(nn.Module):
             if mlp.router == "sigmoid":
                 mlp.step_counts += c
 
-    def forward(self, idx, targets=None, all_logits=False, cache=None):
+    def forward(self, idx, targets=None, all_logits=False, cache=None, logprobs=False):
         t = idx.shape[1]
         start = cache[0].get("pos", 0) if cache is not None else 0
         cos, sin = self.rotary(start, t)
@@ -402,12 +408,16 @@ class MoETransformer(nn.Module):
         w = self.output_weight()
         if targets is None:
             return F.linear(x if all_logits else x[:, -1:], w), None
-        ce = chunked_cross_entropy(x, w, targets)
-        zero = torch.zeros_like(ce)
+        zero = torch.zeros((), dtype=torch.float32, device=x.device)
         aux = aux / n_moe if n_moe else zero
         z = z / n_moe if n_moe else zero
         coef = self.cfg.seq_aux_coef if self.cfg.router == "sigmoid" else self.cfg.aux_loss_coef
-        loss = ce + coef * aux + self.cfg.router_z_loss_coef * z
+        reg = coef * aux + self.cfg.router_z_loss_coef * z
+        if logprobs:
+            # per-token log p(target) and the router regulariser, for rl, dpo and distillation
+            return chunked_logprobs(x, w, targets), reg
+        ce = chunked_cross_entropy(x, w, targets)
+        loss = ce + reg
         mtp = zero
         if self.mtp is not None:
             losses = []
@@ -491,20 +501,3 @@ def set_expert_impl(model, impl="auto", device=None, dtype=torch.bfloat16):
 def set_activation_checkpointing(model, mode="none", every=2):
     for i, layer in enumerate(model.layers):
         layer.ac = mode == "full" or (mode == "selective" and i % every == 0)
-
-
-# batch 8: mean ce over tokens that are not -100, smaller chunks for t4 memory
-from torch.utils.checkpoint import checkpoint as _ckpt
-
-
-def _masked_ce_chunk(h, w, y):
-    return F.cross_entropy(F.linear(h, w).float(), y, ignore_index=-100, reduction="sum")
-
-
-def chunked_cross_entropy(x, w, targets, chunk=2048):
-    h = x.reshape(-1, x.size(-1))
-    y = targets.reshape(-1)
-    total = h.new_zeros((), dtype=torch.float32)
-    for i in range(0, h.size(0), chunk):
-        total = total + _ckpt(_masked_ce_chunk, h[i:i + chunk], w, y[i:i + chunk], use_reentrant=False)
-    return total / (y != -100).sum().clamp(min=1)

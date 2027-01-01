@@ -54,10 +54,6 @@ presets = {
     "20b_a4b": dict(d_model=2560, n_layers=34, dense_ffn_hidden=8192, n_heads=20, n_kv_heads=4, n_experts=48,
                     expert_hidden=1536),
 }
-# doc 13 dense controls: every layer dense with ffn = top_k x expert_hidden, so active compute matches the moe preset
-presets["micro_dense"] = dict(presets["micro_0p1b"], dense_layers=list(range(6)))
-presets["mini_dense"] = dict(presets["mini_0p5b"], dense_layers=list(range(12)))
-presets["4b_dense"] = dict(presets["4b_a08b"], dense_layers=list(range(25)))
 
 
 def ablation_overrides(name, kw):

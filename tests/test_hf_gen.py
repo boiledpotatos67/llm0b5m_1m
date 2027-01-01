@@ -1,9 +1,8 @@
-# Tests for batched hugging face generation and the batched teacher path.
+# Tests for batched hugging face generation and think_eval on an export.
 import torch
 from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
 
 from llm0b_0m.hf_gen import generate, stop_ids
-from llm0b_0m.trace_data import teacher_traces
 
 
 def tiny():
@@ -44,11 +43,11 @@ def test_generate_accepts_message_lists():
     assert a == b
 
 
-def test_teacher_traces_batched_matches_single():
-    tasks = [{"prompt": f"q{i}", "kind": "math", "answer": str(i)} for i in range(5)]
-    text = lambda i, ok: f"<think>\nstep one\n</think>\n\nThe answer is \\boxed{{{i if ok else i + 1}}}."
-    single = lambda p, n: [text(int(p[1:]), False), text(int(p[1:]), True)]
-    batched = lambda ps, n: [single(p, n) for p in ps]
-    a = teacher_traces(tasks, single, n=2, keep=1)
-    b = teacher_traces(tasks, batched, n=2, keep=1, batch=2)
-    assert a == b and a[1]["kept"] == 5 and a[1]["wrong"] == 5
+def test_think_eval_on_an_export():
+    from llm0b_0m.think_eval import evaluate, report
+    tok, m = tiny()
+    tasks = [{"kind": "math", "prompt": "What is 2 + 3?", "answer": "5"},
+             {"kind": "math", "prompt": "What is 4 + 4?", "answer": "8"}]
+    r = evaluate(tok, m, tasks, think=False, max_new_tokens=4, batch_size=2)
+    assert r["n"] == 2 and 0.0 <= r["acc"] <= 1.0 and r["tokens"] <= 4
+    assert report({"nothink": r}).startswith("nothink")

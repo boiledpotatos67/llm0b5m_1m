@@ -1,23 +1,10 @@
-# Tests for stage 2 pieces: source mixing, nothink rows, chat metrics, speed planning and run picking.
+# Tests for stage 2 pieces: nothink rows, chat metrics, speed planning and run picking.
 import json
 
 from llm0b_0m.chat_eval import items, summarize_chat
 from llm0b_0m.pipeline import check_gates, pick, plan_steps, sec_per_step
 from llm0b_0m.rl_data import math_suffix
-from llm0b_0m.sft import load_sources
 from llm0b_0m.trace_data import nothink_rows
-
-
-def test_load_sources_joins_and_shuffles(tmp_path):
-    a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
-    a.write_text("".join(json.dumps({"prompt": f"a{i}", "answer": "x"}) + "\n" for i in range(50)))
-    b.write_text("".join(json.dumps({"prompt": f"b{i}", "answer": "y"}) + "\n" for i in range(50)))
-    rows = load_sources([str(a), str(b)], 30, seed=1)
-    names = [r["prompt"] for r in rows]
-    assert len(rows) == 60
-    assert sorted(names) == sorted([f"a{i}" for i in range(30)] + [f"b{i}" for i in range(30)])
-    assert names[:30] != [f"a{i}" for i in range(30)]
-    assert names == [r["prompt"] for r in load_sources([str(a), str(b)], 30, seed=1)]
 
 
 def test_nothink_rows_drop_the_instruction():

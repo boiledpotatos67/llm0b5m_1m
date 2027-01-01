@@ -1,6 +1,6 @@
 torch>=2.6
 numpy
-transformers>=4.51
+transformers>=4.56
 datasets>=3.0
 safetensors
 pyyaml

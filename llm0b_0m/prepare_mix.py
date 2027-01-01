@@ -124,19 +124,21 @@ def doc_iter(entry, seed, messages=False):
             yield value
 
 
-def pii_cleaner(cfg):
-    # pii replacement only: it replaces text inside a message and never drops one
+def step_cleaner(cfg, step):
+    # a cleaner that runs only this one step of cfg
     only = {k: False for k in clean_steps}
     only.update({k: v for k, v in cfg.items() if k not in only})
-    only["pii"] = cfg["pii"]
+    only[step] = cfg[step]
     return Cleaner(only, dedup=None, decontam=None, lid=None, scorer=None)
 
 
-def clean_chats(chats, judge, scrub):
-    # filters judge the words of each conversation, pii is replaced inside each message, then the template is applied
+def clean_chats(chats, judge, scrub, said=None):
+    # the conversation is judged as a whole, repetition only on what the assistant said, pii replaced inside messages
     out = []
     for msgs in chats:
         if judge is not None and not judge.process([plain_text(msgs)]):
+            continue
+        if said is not None and not said.process([plain_text([m for m in msgs if m["role"] == "assistant"])]):
             continue
         if scrub is not None:
             new = scrub.process([m["content"] for m in msgs])
@@ -229,8 +231,9 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
             mh = ccfg["minhash"]
             dedup = MinHashDedup(**(mh if isinstance(mh, dict) else {}))
         chat = entry.get("format") in ("chat", "qa")
-        cleaner = make({**ccfg, "pii": False} if chat else ccfg, dedup)
-        scrub = pii_cleaner(ccfg) if chat and ccfg.get("pii") else None
+        cleaner = make({**ccfg, "pii": False, "repetition": False} if chat else ccfg, dedup)
+        scrub = step_cleaner(ccfg, "pii") if chat and ccfg.get("pii") else None
+        said = step_cleaner(ccfg, "repetition") if chat and ccfg.get("repetition") else None
         budget, fim_rate = num(entry["tokens"]), float(entry.get("fim_rate", 0))
         min_len = num(entry.get("min_doc_tokens", 0))
         got = docs = batches = 0
@@ -239,7 +242,7 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
         def take(batch):
             nonlocal got, docs, need_val
             if batch and isinstance(batch[0], list):
-                batch = clean_chats(batch, cleaner, scrub)
+                batch = clean_chats(batch, cleaner, scrub, said)
             elif cleaner is not None:
                 batch = cleaner.process(batch)
             for doc in encode_docs(tok, batch, ids, fim_rate, rng):
@@ -272,6 +275,8 @@ def prepare_source(name, entries, tok, root, val_tokens, shard_tokens, seed, doc
         rep = cleaner.report() if cleaner else None
         if scrub is not None:
             rep = dict(rep or {}, pii=scrub.report().get("pii", {}))
+        if said is not None:
+            rep = dict(rep or {}, assistant_repetition=said.report().get("stats", {}))
         stats.append({"dataset": src, "url": f"https://huggingface.co/datasets/{src}" if hub else src,
                       "revision": revision_of(src) if hub and live else None,
                       "downloaded": time.strftime("%Y-%m-%d"), "config": entry.get("config"),
@@ -294,17 +299,19 @@ def report(root):
     with open(os.path.join(root, "manifest.json")) as f:
         manifest = json.load(f)
     for src, meta in manifest.items():
-        gone = " (removed)" if meta.get("removed") else ""
         for e in meta["entries"]:
             c = (e.get("clean") or {}).get("stats", {})
             removed = sorted(((k, v) for k, v in c.items() if k not in ("seen", "kept")), key=lambda kv: -kv[1])
-            print(f"{src}{gone} | {e['dataset']}: kept {c.get('kept', e['docs']):,} of {c.get('seen', e['docs']):,} docs, "
+            print(f"{src} | {e['dataset']}: kept {c.get('kept', e['docs']):,} of {c.get('seen', e['docs']):,} docs, "
                   f"{e['train_tokens']:,} train tokens, license {e['license']}")
             if removed:
                 print("    removed: " + ", ".join(f"{k}={v:,}" for k, v in removed))
             pii = (e.get("clean") or {}).get("pii", {})
             if pii:
                 print("    pii replaced: " + ", ".join(f"{k}={v:,}" for k, v in pii.items()))
+            said = (e.get("clean") or {}).get("assistant_repetition")
+            if said:
+                print(f"    assistant repetition: removed {said.get('seen', 0) - said.get('kept', 0):,} of {said.get('seen', 0):,}")
     log = os.path.join(root, "decontam_log.json")
     if os.path.exists(log):
         with open(log) as f:

@@ -35,15 +35,9 @@ def stop_example(text, gold, min_extra_lines=2):
     return f"<think>\n{kept}\n</think>\n\nThe answer is \\boxed{{{gold}}}."
 
 
-def teacher_dtype(device):
-    if device.type != "cuda":
-        return torch.float32
-    return torch.bfloat16 if torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
-
-
 def hf_teacher(name, device):
-    from transformers import AutoModelForCausalLM
-    m = AutoModelForCausalLM.from_pretrained(name, torch_dtype=teacher_dtype(device)).to(device).eval()
+    from .hf_gen import load_hf
+    _, m = load_hf(name, device)
     return lambda x, y: hf_logprobs(m, x, y)
 
 
