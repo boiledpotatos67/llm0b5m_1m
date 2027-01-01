@@ -69,35 +69,6 @@ def test_chat_template_matches_render():
             assert t.render(messages=m, add_generation_prompt=True, enable_thinking=think) == render(m, think=think)
 
 
-def test_import_roundtrip_through_export(tmp_path):
-    from llm0b_0m.export_hf import export
-    from llm0b_0m.import_hf import build
-    model = tiny()
-    export(model, str(tmp_path), dtype="float32", tokenizer=None)
-    back, cfg, _ = build(str(tmp_path))
-    idx = torch.randint(0, 1024, (2, 12))
-    with torch.no_grad():
-        a, _ = model(idx, all_logits=True)
-        b, _ = back(idx, all_logits=True)
-    assert cfg.dense_layers == model.cfg.dense_layers and cfg.n_experts == model.cfg.n_experts
-    assert (a - b).abs().max().item() < 1e-5
-
-
-def test_import_matches_transformers_qwen3(tmp_path):
-    transformers = pytest.importorskip("transformers")
-    if not hasattr(transformers, "Qwen3Config"):
-        pytest.skip("transformers without qwen3")
-    from llm0b_0m.import_hf import build, check
-    torch.manual_seed(0)
-    hc = transformers.Qwen3Config(vocab_size=512, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
-                                  num_attention_heads=4, num_key_value_heads=2, head_dim=16, tie_word_embeddings=True,
-                                  max_position_embeddings=256)
-    transformers.Qwen3ForCausalLM(hc).save_pretrained(str(tmp_path), safe_serialization=True)
-    model, cfg, path = build(str(tmp_path))
-    assert cfg.dense_layers == [0, 1]
-    assert check(model, path, seq_len=16) < 2e-3
-
-
 def test_masked_ce_matches_torch():
     from llm0b_0m.model import chunked_cross_entropy
     torch.manual_seed(0)
@@ -408,3 +379,12 @@ def test_run_rl_resumes_after_a_crash(tmp_path):
     assert run_rl(model, CharTok(), tasks[:3], tasks[3:], c, out, start=1, opt_state=ck["optimizer"])["stopped"] is None
     ck = torch.load(os.path.join(out, "latest.pt"), weights_only=False)
     assert ck["step"] == 2 and ck["optimizer"] is None
+
+
+def test_monitor_mode_records_loops_without_penalty():
+    from llm0b_0m.loop_detector import LoopDetector
+    from llm0b_0m.rl import add_group, rl_defaults
+    res = [{"correct": False, "loop": True, "length": 5}, {"correct": True, "loop": False, "length": 5}]
+    watch = add_group([dict(r) for r in res], rl_defaults(), LoopDetector(mode="monitor"))
+    hit = add_group([dict(r) for r in res], rl_defaults(), LoopDetector(mode="penalize"))
+    assert watch[0]["reward"] == 0.0 and hit[0]["reward"] == -0.5

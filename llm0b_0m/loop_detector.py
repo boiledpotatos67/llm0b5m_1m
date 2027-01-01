@@ -12,10 +12,6 @@ def thinking_part(text):
     return text.split(think_open, 1)[1] if think_open in text else text
 
 
-def answer_part(text):
-    return text.split(think_close, 1)[1] if think_close in text else ""
-
-
 def scrub(text):
     # drop code fences, display math and table rows: repetition there is normal
     text = re.sub(r"```.*?(```|$)", " ", text, flags=re.S)
@@ -50,18 +46,6 @@ class LoopDetector:
         self.span, self.repeats, self.mode, self.scope = span, repeats, mode, scope
         self.tokenize, self.embed = tokenize, embed
         self.similarity, self.semantic_repeats = similarity, semantic_repeats
-
-    @classmethod
-    def from_config(cls, cfg, **kw):
-        c = dict(cfg.get("loop_detector", {}) if cfg else {})
-        args = dict(span=c.get("span_tokens", 50), repeats=c.get("min_repeats", 3), mode=c.get("mode", "monitor"),
-                    scope=c.get("scope", "think_only"))
-        args.update(kw)
-        return cls(**args)
-
-    @property
-    def penalize(self):
-        return self.mode == "penalize"
 
     def tokens(self, text):
         return self.tokenize(text) if self.tokenize else text.split()

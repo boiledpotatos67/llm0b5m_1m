@@ -2,7 +2,7 @@ import copy
 
 reward_version = "v2"
 defaults = {"correct": 1.0, "wrong": 0.0, "truncated_no_loop": "mask", "loop_penalty": -0.5,
-            "efficiency_bonus": {"enabled": False, "max": 0.1, "among_correct_only": True}}
+            "efficiency_bonus": {"enabled": False, "max": 0.1}}
 
 
 def merged(cfg):

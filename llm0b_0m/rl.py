@@ -20,9 +20,9 @@ from .verifiers import verify
 
 
 def rl_defaults():
-    return {"enabled": True, "algorithm": "dapo", "clip": {"low": 0.2, "high": 0.28}, "group_size": 8,
+    return {"clip": {"low": 0.2, "high": 0.28}, "group_size": 8,
             "groups_per_step": 4, "rollout_tasks": 0, "dynamic_sampling": True, "max_attempts": 3,
-            "token_level_loss": True, "max_response_tokens": 1024, "temperature": 1.0, "top_p": 1.0, "think": True,
+            "max_response_tokens": 1024, "temperature": 1.0, "top_p": 1.0, "think": True,
             "lr": 1e-6, "updates_per_step": 2, "micro_batch": 2, "steps": 100, "max_hours": 0.0, "eval_every": 20,
             "save_every": 20, "dev_limit": 32, "eval_temperature": 0.0, "min_tests": 1, "timeout": 5.0,
             "max_executor_error": 0.01, "premature_alert": 0.3, "loop_mode": "penalize", "loop_span": 50,
@@ -62,7 +62,7 @@ def detector_of(c):
 
 
 def add_group(results, c, detector):
-    rewards, mask = shape_rewards(results, c["rewards"], penalize_loops=detector.mode != "off")
+    rewards, mask = shape_rewards(results, c["rewards"], penalize_loops=detector.mode == "penalize")
     for r, rw, m, a in zip(results, rewards, mask, grpo_advantages(rewards, mask)):
         r.update(reward=rw, mask=m, adv=a)
     return results

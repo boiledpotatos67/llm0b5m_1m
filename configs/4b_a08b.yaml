@@ -53,11 +53,9 @@ post_training:
     stop_supervision: true
   rl:                           # forced rl: external verifiers
     enabled: true
-    algorithm: dapo
     clip: {low: 0.2, high: 0.28}
     group_size: 16
     dynamic_sampling: true
-    token_level_loss: true
     max_response_tokens: 16384
     domains:
       math: {weight: 0.35, verifier: math_equivalence}
@@ -69,7 +67,7 @@ post_training:
       wrong: 0.0
       truncated_no_loop: mask
       loop_penalty: -0.5
-      efficiency_bonus: {enabled: false, max: 0.1, among_correct_only: true}
+      efficiency_bonus: {enabled: false, max: 0.1}
     validation: {human_review_per_checkpoint: 150, min_reviewer_agreement: 0.90, max_verifier_false_pass: 0.02}
   self_rl:
     enabled: false              # master switch (env LLM4B_DISABLE_SELF_RL=1 overrides)
@@ -78,15 +76,6 @@ post_training:
     gate: {solve_rate_band: [0.2, 0.8]}
     max_iterations: 5
     circuit_breaker: {eval_every_steps: 50, max_heldout_drop_pts: 1.5, max_loop_rate: 0.02}
-
-loop_detector:
-  mode: monitor
-  scope: think_only
-  exclude: [code_blocks, math, tables]
-  span_tokens: 50
-  min_repeats: 3
-  semantic: {enabled: true, similarity: 0.95, min_repeats: 3}
-  calibration: {labeled_set: data/loop_labels_500.jsonl, min_precision: 0.95}
 
 eval:
   sampling_seeds: 3

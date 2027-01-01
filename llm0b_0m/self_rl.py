@@ -23,7 +23,7 @@ proposer = ("Write a short, deterministic Python function `f(x)` and a test inpu
 
 def self_defaults():
     return merge(rl_defaults(), {
-        "enabled": False, "steps": 30, "proposals_per_step": 4, "propose_tokens": 512,
+        "steps": 30, "proposals_per_step": 4, "propose_tokens": 512,
         "propose_temperature": 1.0, "anchor_real_fraction": 0.3, "min_anchor": 1, "max_response_tokens": 512,
         "gate": {"solve_rate_band": [0.2, 0.8]},
         "circuit_breaker": {"eval_every_steps": 10, "max_heldout_drop_pts": 1.5, "max_loop_rate": 0.02},

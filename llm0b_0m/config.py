@@ -43,6 +43,7 @@ class ModelConfig:
         assert self.attn_pattern and set(self.attn_pattern) <= {"global", "local"}
         assert self.mtp_depth >= 0 and self.shared_experts >= 0
         assert self.balance_scope in ("micro", "global")
+        assert self.qk_norm, "q and k are always normalised (qwen3 layout); qk_norm cannot be turned off"
 
 
 presets = {

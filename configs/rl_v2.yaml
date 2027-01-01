@@ -3,7 +3,6 @@
 post_training:
   rl:
     enabled: true
-    algorithm: dapo
     group_size: 8
     groups_per_step: 8
     rollout_tasks: 12
@@ -26,5 +25,3 @@ post_training:
     sources: {math: rl_tasks.jsonl, code: none, secure_code: none, instructions: none}
     domains:
       math: {weight: 1.0}
-loop_detector:
-  mode: penalize
